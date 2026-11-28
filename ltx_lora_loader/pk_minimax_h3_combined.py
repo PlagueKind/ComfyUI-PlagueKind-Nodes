@@ -117,9 +117,23 @@ def prepare_vlm_image(image, resolution):
 
 
 def prepare_minimax_h3_vlm_video_frames(frames, resolution):
-    """Apply the Qwen3-VL resolution to a chronological BHWC frame batch."""
-    prepared = [prepare_vlm_image(frames[index:index + 1], resolution) for index in range(frames.shape[0])]
-    return torch.cat(prepared, dim=0)
+    """Apply the Qwen3-VL resolution to a chronological BHWC frame batch.
+
+    All frames share one source size, so they get one target: a single
+    batched interpolate (one kernel launch) instead of a per-frame loop --
+    bit-identical math, because bicubic resize is per-pixel and stateless.
+    """
+    if frames.shape[0] == 0:
+        return frames
+    target = resolve_vlm_resolution(resolution)
+    if target is None:
+        return frames
+    height, width = frames.shape[1:3]
+    target_height, target_width = vlm_target_dimensions(height, width, target)
+    samples = frames.movedim(-1, 1)
+    if (width, height) == (target_width, target_height):
+        return frames
+    return _resize_nchw_bicubic(samples, target_width, target_height).movedim(1, -1)
 
 
 def _core():
@@ -180,8 +194,10 @@ def media_refs(references, vae, audio_vae, ref_image_size, width, height, length
     is a Media Loader's / Prompt Builder's: pictures, videos, index-paired
     video_audios, standalone audios. Labels continue `counters`, one per
     kind, in that node's order: a video's soundtrack is labelled before it.
-    (refmod_nodes.py, adapted to import core's helpers via this file's
-    `_core()` instead of a local relative import.)"""
+    Returns (items, blocks, mapping, block_labels): `block_labels` is the
+    mapping line for each DiT block, in block order, so the caller can name
+    a block in error messages. (refmod_nodes.py, adapted to import core's
+    helpers via this file's `_core()` instead of a local relative import.)"""
     core = _core()
     _resize, _encode_ref_audio = core._resize, core._encode_ref_audio
     adapt_canvas, temporal_shape = core.adapt_canvas, core.temporal_shape
@@ -190,7 +206,7 @@ def media_refs(references, vae, audio_vae, ref_image_size, width, height, length
     if not isinstance(references, dict):
         raise ValueError("'references' is not a Media Loader bundle.")
     frame_count, _t, _a = temporal_shape(length)
-    items, blocks, mapping = [], [], []
+    items, blocks, mapping, block_labels = [], [], [], []
     seq = lambda key: [v for v in (references.get(key) or []) if v is not None] if key != "video_audios" else list(references.get(key) or [])
 
     for n, img in enumerate(seq("pictures"), 1):
@@ -208,6 +224,7 @@ def media_refs(references, vae, audio_vae, ref_image_size, width, height, length
         if vae is not None:
             z = vae.encode(resized)
             blocks.append({"kind": "image", "latent_h": th // 16, "latent_w": tw // 16, "latent": z})
+            block_labels.append(mapping[-1])
 
     tracks = seq("video_audios")
     videos = references.get("videos") or []
@@ -247,6 +264,7 @@ def media_refs(references, vae, audio_vae, ref_image_size, width, height, length
         blocks.append({"kind": "video_audio" if ref_audio_t else "video",
                        "latent_t": z.shape[2], "latent_h": ch // 16, "latent_w": cw // 16,
                        "ref_audio_t": ref_audio_t, "latent": z, "audio_latent": audio_latent})
+        block_labels.append(mapping[-1])
 
     for n, audio in enumerate(seq("audios"), 1):
         counters["audio"] += 1
@@ -255,7 +273,8 @@ def media_refs(references, vae, audio_vae, ref_image_size, width, height, length
         if audio_vae is not None:
             audio_latent, ref_audio_t = _encode_ref_audio(audio_vae, audio)
             blocks.append({"kind": "audio", "ref_audio_t": ref_audio_t, "audio_latent": audio_latent})
-    return items, blocks, mapping
+            block_labels.append(mapping[-1])
+    return items, blocks, mapping, block_labels
 
 
 # --------------------------------------------------------------------------
@@ -316,13 +335,16 @@ class PK_MiniMaxH3Combined(io.ComfyNode):
                             "can be several times slower. 'none' shows first_frame/last_frame/reference_images/"
                             "video/media pictures to the text encoder only - no VAE-encoded DiT reference block "
                             "(RefMods are unaffected; they're already pre-encoded)."),
-                io.Int.Input("vlm_resolution", default=384, min=0, max=4096, step=32,
+                io.Int.Input("vlm_resolution", default=384, min=0, max=4096, step=32, optional=True,
                     tooltip="Qwen3-VL presentation resolution for still pictures (keyframes and reference "
                             "images), independent of the resolution actually VAE-encoded as the DiT reference. "
-                            "0 (or out of 256-4096) keeps the same resolution as the DiT reference."),
-                io.Int.Input("vlm_video_resolution", default=384, min=0, max=4096, step=32,
+                            "0 (or out of 256-4096) keeps the same resolution as the DiT reference. "
+                            "Does not apply to the reference_videos inputs (vlm_video_resolution) or to "
+                            "RefMods (refmod_vlm_resolution)."),
+                io.Int.Input("vlm_video_resolution", default=384, min=0, max=4096, step=32, optional=True,
                     tooltip="Qwen3-VL presentation resolution for the `reference_videos` inputs' sampled frames. "
-                            "Higher values use more visual tokens. 0 (or out of 256-4096) keeps original size."),
+                            "Higher values use more visual tokens. 0 (or out of 256-4096) keeps original size. "
+                            "RefMod videos use refmod_vlm_resolution instead."),
                 io.Custom("H3_REFS").Input("references", optional=True,
                     tooltip="Media Loader bundle (pictures/videos/video_audios/audios). "
                             "Labelled after first_frame/last_frame/reference_images/reference_videos/reference_audios, before RefMods."),
@@ -330,8 +352,35 @@ class PK_MiniMaxH3Combined(io.ComfyNode):
                     tooltip="RefMod bundle from a RefMod Stack, or a Prompt Builder's 'mods' output. Labelled last."),
                 io.Float.Input("reference_fps", default=24.0, min=1.0, max=120.0,
                     tooltip="Playback rate assumed when reconstructing a RefMod video reference's timestamps."),
-                io.Int.Input("max_total_tokens", default=0, min=0, max=2147483647,
+                io.Int.Input("max_total_tokens", default=0, min=0, max=2147483647, optional=True,
                     tooltip="Refuse RefMod bundles over this many reference tokens. 0 = no limit."),
+                io.Int.Input("refmod_vlm_resolution", default=0, min=0, max=4096, step=32, optional=True,
+                    tooltip="Qwen3-VL presentation resolution for RefMod references (their pictures and "
+                            "sampled video frames) -- the two vlm dials above cover keyframes and the native "
+                            "reference inputs, and RefMods were never wired to them. 0 (default) keeps the "
+                            "full decoded resolution, bit-identical to before this dial existed; 256-4096 "
+                            "snaps to the 32px Qwen grid and downsamples the presentation only, the "
+                            "VAE-encoded DiT latent block always keeps full fidelity. Smaller = fewer vision "
+                            "tokens, faster encodes. Applies only when a RefMod is actually presented to the "
+                            "encoder (see refmod_vlm)."),
+                io.Int.Input("max_ref_dit_tokens", default=0, min=0, max=2147483647, optional=True,
+                    tooltip="WARNING-ONLY cap (never blocks the run) on the total DiT-side reference "
+                            "tokens across ALL sources (native images/videos/audios, the media bundle, "
+                            "RefMods, and keyframes) -- unlike max_total_tokens, which counts RefMod VLM "
+                            "tokens only. 0 (default) = off. The per-source math matches core's "
+                            "PackedLayout packing exactly (one row per 2x2 latent patch per frame; 2 rows "
+                            "per audio latent frame). The model itself has no token cap -- it allocates to "
+                            "whatever you pack, and the real constraint is VRAM -- so when the total "
+                            "exceeds the limit the node prints the per-source breakdown to the console and "
+                            "keeps running, instead of you finding out at OOM time."),
+                io.Combo.Input("refmod_vlm", default="auto", options=["auto", "present", "skip"],
+                    tooltip="RefMod text/vision-encoder presentation. 'auto' (default): shown when the "
+                            "H3 video VAE is connected -- the historical behavior -- and DiT-only without "
+                            "one (a RefMod no longer errors on a missing VAE: its pre-encoded latent still "
+                            "conditions the DiT, only the VLM never sees it). 'present': require the VAE "
+                            "(errors without it, as before). 'skip': never decode for the VLM -- zero "
+                            "decode cost and zero vision tokens, the reference conditions the DiT alone; "
+                            "prompt mentions of its <Picture N> label won't bind on the VLM side."),
             ],
             outputs=[
                 io.Conditioning.Output(display_name="conditioning"),
@@ -347,7 +396,9 @@ class PK_MiniMaxH3Combined(io.ComfyNode):
                 reference_videos=None, reference_video_audios=None, reference_audios=None,
                 ref_image_size="match", vlm_resolution=384, vlm_video_resolution=384,
                 references=None, mods=None,
-                reference_fps=24.0, max_total_tokens=0) -> io.NodeOutput:
+                reference_fps=24.0, max_total_tokens=0,
+                refmod_vlm_resolution=0, max_ref_dit_tokens=0,
+                refmod_vlm="auto") -> io.NodeOutput:
         core = _core()
 
         if not math.isfinite(reference_fps) or not 1 <= reference_fps <= 120:
@@ -368,6 +419,8 @@ class PK_MiniMaxH3Combined(io.ComfyNode):
         keyframe_vlm_images = []  # Qwen-facing copies (vlm_resolution), only used when nothing else needs minimax_ref_items
         ref_items = []          # tokenizer presentation, in order (native refs/video/audio/media/RefMods)
         ref_blocks = []          # -> metadata["minimax_refs"], same order
+        block_labels = []        # mapping line per ref_block (same order) -- names a block in error messages
+        keyframe_labels = []     # mapping line per keyframe (same order)
         mapping = []
         counters = {"image": 0, "video": 0, "audio": 0}
 
@@ -378,12 +431,14 @@ class PK_MiniMaxH3Combined(io.ComfyNode):
             counters["image"] += 1
             mapping.append(f"<Picture {counters['image']}> = first frame")
             keyframes.append({"resolved_frame_index": 0, "image": img})
+            keyframe_labels.append(mapping[-1])
         if last_frame is not None:
             img = core._resize(last_frame[:1], width, height, "center")
             keyframe_vlm_images.append(prepare_vlm_image(img, vlm_resolution))
             counters["image"] += 1
             mapping.append(f"<Picture {counters['image']}> = last frame")
             keyframes.append({"resolved_frame_index": frame_count - 1, "image": img})
+            keyframe_labels.append(mapping[-1])
 
         # ---- native reference images (Autogrow: reference_image_0, reference_image_1, ...) ----
         for img in (reference_images or {}).values():
@@ -403,6 +458,7 @@ class PK_MiniMaxH3Combined(io.ComfyNode):
             if vae is not None and encode_refs:
                 z = vae.encode(resized)
                 ref_blocks.append({"kind": "image", "latent_h": th // 16, "latent_w": tw // 16, "latent": z})
+                block_labels.append(mapping[-1])
 
         # ---- native-style reference videos (Autogrow `reference_videos`) ----
         # Mirrors core's MiniMaxH3ReferenceToVideo ref_videos/ref_video_audios:
@@ -446,6 +502,7 @@ class PK_MiniMaxH3Combined(io.ComfyNode):
             ref_blocks.append({"kind": "video_audio" if v_ref_audio_t else "video",
                                 "latent_t": v_z.shape[2], "latent_h": v_ch // 16, "latent_w": v_cw // 16,
                                 "ref_audio_t": v_ref_audio_t, "latent": v_z, "audio_latent": v_audio_latent})
+            block_labels.append(mapping[-1])
 
         # ---- native-style standalone reference audios (Autogrow `reference_audios`) ----
         for a_idx, a_clip in enumerate((reference_audios or {}).values(), 1):
@@ -457,13 +514,15 @@ class PK_MiniMaxH3Combined(io.ComfyNode):
             if audio_vae is not None:
                 a_latent, a_ref_t = core._encode_ref_audio(audio_vae, a_clip)
                 ref_blocks.append({"kind": "audio", "ref_audio_t": a_ref_t, "audio_latent": a_latent})
+                block_labels.append(mapping[-1])
 
         # ---- Media Loader bundle ----
         if references is not None:
-            m_items, m_blocks, m_mapping = media_refs(
+            m_items, m_blocks, m_mapping, m_block_labels = media_refs(
                 references, vae if encode_refs else None, audio_vae, size_mode, width, height, length, counters)
             ref_items.extend(m_items)
             ref_blocks.extend(m_blocks)
+            block_labels.extend(m_block_labels)
             mapping.extend(m_mapping)
 
         # ---- RefMod bundle ----
@@ -475,6 +534,18 @@ class PK_MiniMaxH3Combined(io.ComfyNode):
                     f"RefMods require {total} tokens; the limit is {max_total_tokens}. "
                     "Lower a weight, drop a pick, or raise the limit."
                 )
+        # RefMod VLM presentation: the pre-encoded latent is packed into the
+        # DiT regardless; showing the VLM the reference (one full VAE decode
+        # per distinct pick + vision tokens) is the optional part. 'auto'
+        # (default) keeps the historical behavior -- presented whenever the
+        # VAE is connected -- while a missing VAE now degrades to DiT-only
+        # instead of erroring (native images degrade the other way: VLM-only
+        # without a VAE). 'skip' never decodes: zero presentation cost, the
+        # reference conditions the DiT alone.
+        if refmod_vlm == "present" and vae is None:
+            raise ValueError(
+                "refmod_vlm='present' requires the H3 video VAE to show RefMods to the encoder.")
+        present_mods = (refmod_vlm == "present") or (refmod_vlm == "auto" and vae is not None)
         decoded = {}
         for mod, strength in active:
             block = mod.ref_block(strength)
@@ -486,27 +557,74 @@ class PK_MiniMaxH3Combined(io.ComfyNode):
                 raise ValueError(f"RefMod '{mod.name}' has kind '{kind}', which this node cannot label.")
             counters[kind] += 1
             mapping.append(f"<{KIND_LABEL[kind]} {counters[kind]}> = {mod.name}")
-            item = {"type": kind}
-            if kind != "audio":
-                if vae is None:
-                    raise ValueError(f"RefMod '{mod.name}' needs the H3 video VAE to be shown to the encoder.")
-                key = (id(mod), round(float(strength), 4))
+            if kind == "audio":
+                ref_items.append({"type": "audio"})
+            elif not present_mods:
+                # DiT-only: no VLM item (a bare item has no pixels, and the
+                # tokenizer requires data on image/video items); the
+                # pre-encoded latent still packs into the DiT, and the mapping
+                # line documents the reference in the reference_map output.
+                pass
+            else:
+                item = {"type": kind}
+                # (name, strength) is the dedupe key: two picks of the same
+                # RefMod at the same weight share one VAE decode. A name key
+                # is readable and can't collide the way id() can.
+                key = (mod.name, round(float(strength), 4))
                 if key not in decoded:
                     pixels = vae.decode(block["latent"])
                     if pixels.ndim == 5 and pixels.shape[0] == 1:
                         pixels = pixels[0]
                     decoded[key] = pixels.cpu()
                 pixels = decoded[key]
+                # The VLM sees the presentation through refmod_vlm_resolution
+                # (0 = full decoded resolution, exactly as before the dial
+                # existed). The DiT latent block is always full fidelity.
                 if kind == "image":
-                    item["data"] = pixels[:1].clone()
+                    image_in = pixels[:1]
+                    image_out = prepare_vlm_image(image_in, refmod_vlm_resolution)
+                    item["data"] = image_out if image_out is not image_in else image_in.clone()
                 else:
                     times = [i / 2 for i in range(math.ceil(pixels.shape[0] * 2 / reference_fps))]
                     idx = [min(round(t * reference_fps), pixels.shape[0] - 1) for t in times]
-                    item["data"] = pixels[idx].clone()
+                    frames_in = pixels[idx]
+                    frames_out = prepare_minimax_h3_vlm_video_frames(frames_in, refmod_vlm_resolution)
+                    item["data"] = frames_out if frames_out is not frames_in else frames_in.clone()
                     item["timestamps"] = times
-            ref_items.append(item)
+                ref_items.append(item)
             ref_blocks.append(block)
+            block_labels.append(mapping[-1])
         del decoded
+
+        # ---- DiT reference-token budget (every source, before anything is encoded) ----
+        if max_ref_dit_tokens > 0:
+            # Packed-row counts exactly as core's PackedLayout packs them: one
+            # row per 2x2 latent patch per frame for image/video blocks, 2 rows
+            # per audio latent frame for audio blocks. Keyframes ride the
+            # target's spatial grid (their resized canvas is exactly width x height).
+            def _block_rows(blk):
+                n = 0
+                if blk["kind"] == "image":
+                    n = (blk["latent_h"] // 2) * (blk["latent_w"] // 2)
+                elif blk["kind"] in ("video", "video_audio"):
+                    n = blk["latent_t"] * (blk["latent_h"] // 2) * (blk["latent_w"] // 2)
+                if blk.get("ref_audio_t", 0):
+                    n += blk["ref_audio_t"] * 2
+                return n
+            parts = [(label, _block_rows(blk)) for blk, label in zip(ref_blocks, block_labels)]
+            for kf, label in zip(keyframes, keyframe_labels):
+                kh, kw = kf["image"].shape[-2:]
+                parts.append((label, (kh // 32) * (kw // 32)))
+            total = sum(n for _lbl, n in parts)
+            if total > max_ref_dit_tokens:
+                detail = ", ".join(f"{lbl} = {n:,}" for lbl, n in parts if n)
+                # The model itself has no token cap -- it allocates to the
+                # layout. The limit is the user's VRAM (every packed token pays
+                # a full hidden activation per step, per layer), so this is a
+                # heads-up, not a wall: name the cost, keep running.
+                print(f"[PlagueKind | MiniMax H3 Combined] References + keyframes total "
+                      f"{total:,} DiT tokens, over the {max_ref_dit_tokens:,} limit. "
+                      f"Per source: {detail}")
 
         # ---- tokenize + encode ----
         # The tokenizer's `images=` path is only consulted when
