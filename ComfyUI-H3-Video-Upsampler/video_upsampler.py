@@ -114,13 +114,39 @@ def fit_frames(images, w, h):
 
 
 def slice_audio(audio, t0, t1):
-    """The part of an AUDIO dict from t0 to t1 seconds (None stays None)."""
+    """The part of an AUDIO dict from t0 to t1 seconds, silence-padded past its end
+    (None stays None)."""
     if audio is None:
         return None
     sr = int(audio["sample_rate"])
     wav = audio["waveform"]
     a, b = max(0, int(round(t0 * sr))), max(0, int(round(t1 * sr)))
-    return {"waveform": wav[..., a:max(a + 1, b)], "sample_rate": sr}
+    b = max(a + 1, b)
+    out = wav[..., a:b]
+    if int(out.shape[-1]) < b - a:
+        # the span runs past the soundtrack's end (audio shorter than the video):
+        # pad with silence, or the audio VAE gets a few samples and its conv fails
+        pad = torch.zeros(out.shape[:-1] + (b - a - int(out.shape[-1]),),
+                          dtype=wav.dtype, device=wav.device)
+        out = torch.cat([out, pad], dim=-1)
+    return {"waveform": out, "sample_rate": sr}
+
+
+def check_audio_length(audio, n_frames, fps):
+    """Warn when the soundtrack and the clip disagree on length at `fps`: the usual
+    cause is an unwired fps on a clip that isn't 24 fps, which puts the soundtrack
+    out of sync and sends late close-ups past its end."""
+    if audio is None:
+        return
+    a_s = int(audio["waveform"].shape[-1]) / float(audio["sample_rate"])
+    clip_fps = float(fps) if fps else float(H3_FPS)
+    v_s = n_frames / clip_fps
+    if a_s <= 0 or abs(v_s - a_s) / max(v_s, a_s) <= 0.05:
+        return
+    print(f"[{TAG}] warning: {n_frames} frames at {clip_fps:g} fps is {v_s:.2f} s but the "
+          f"soundtrack is {a_s:.2f} s" + (
+              f"; the clip may be {n_frames / a_s:.3g} fps, wire fps from the video"
+              if not fps else ""), flush=True)
 
 
 def pad_frames(images, length):
@@ -530,12 +556,14 @@ class HTCVideoUpsampler:
                     "tooltip": ("How much the re-draw is allowed to change. 0.6 (default) keeps "
                                 "faces close to your clip. 0.8 = the original Regen2K recipe: "
                                 "sharper, but faces drift more. Lower than 0.6 changes less "
-                                "again and sharpens less. regen2k only.")}),
+                                "again and sharpens less. regen2k; under ic: the face "
+                                "close-ups only.")}),
                 "redraw_steps": (list(REDRAW_STEPS), {
                     "default": REDRAW_STEPS[0],
                     "tooltip": ("Re-draw steps. 3 = the recipe. 2 = about a third faster; for "
                                 "regen2k it looked the same in side-by-side tests, for ic it "
-                                "starts later, so less is re-drawn.")}),
+                                "starts later, so less is re-drawn. Also the steps of the "
+                                "face close-ups.")}),
                 # appended last: widgets_values are positional
                 "method": (list(_ic.METHODS), {
                     "default": _ic.METHODS[0], "tooltip": _ic.METHOD_TIP}),
@@ -565,6 +593,9 @@ class HTCVideoUpsampler:
                     "Optional, method ic only: the H3 text encoder (CLIPLoader, type minimax), "
                     "shown each piece of the clip. Unwired, ic uses its task prompt encoded "
                     "once (upsample_ic_task.safetensors) and no text encoder loads.")}),
+                # appended after clip: no existing slot or widget value moves
+                "face_pass": (list(FACE_PASS_MODES), {
+                    "default": "auto", "tooltip": FACE_PASS_TIP}),
             },
         }
 
@@ -582,14 +613,19 @@ class HTCVideoUpsampler:
             lora, tile_tokens, sampler_name, redraw_seed=REGEN2K_SEED,
             attention="sparse", chunk_join="stepped", chunking=True, tiling=True,
             redraw_start=0.6, redraw_steps=REDRAW_STEPS[0], method=_ic.METHODS[0],
-            sharpness=_tu.SHARPNESS,
+            sharpness=_tu.SHARPNESS, face_pass="auto",
             audio=None, audio_vae=None, conditioning=None, fps=None, clip=None):
         check_vae(vae)
         if _ic.is_ic(method) and float(denoise) > 0.0:
             _ic.preflight(clip, lora, model=model)
+            if face_pass_on(face_pass, method, denoise):
+                # the close-ups are Regen2K: fail now, not after the ic pass
+                import folder_paths  # noqa: PLC0415
+                folder_paths.get_full_path_or_raise("loras", REGEN2K_DEFAULT_LORA)
         n = int(images.shape[0])
         if n < 1:
             raise ValueError(f"{TAG}: no frames")
+        check_audio_length(audio, n, fps)
         src_w, src_h = int(images.shape[2]), int(images.shape[1])
         w, h = grid_size(src_w, src_h)
         length = valid_length(n)
@@ -603,17 +639,42 @@ class HTCVideoUpsampler:
             method=method, clip=clip, vae=vae, sharpness=sharpness)
         img = decode_streamed(vae.decode, vid, n)
         del vid
-        # IC keeps faces from the draft: the small-face close-ups are Regen2K's fix
-        if float(denoise) > 0.0 and not _ic.is_ic(method):
+        # auto: Regen2K only (IC keeps faces from the draft); on: under ic too, small
+        # faces only, drawn by Regen2K. See face_pass_on.
+        if face_pass_on(face_pass, method, denoise):
             img = img.float().cpu()
             img, note = _fp.apply(img, images, close_up_fn(
-                vae, model, upscale_model, denoise, lora, tile_tokens, sampler_name,
-                redraw_seed, audio, audio_vae, fps, attention, chunk_join, chunking, tiling,
-                redraw_start, redraw_steps, method=method, clip=clip, sharpness=sharpness),
-                float(fps) if fps else float(H3_FPS))
+                vae, model, upscale_model, close_up_strength(method, denoise), lora,
+                tile_tokens, sampler_name, redraw_seed, audio, audio_vae, fps, attention,
+                chunk_join, chunking, tiling, redraw_start, redraw_steps,
+                method=_ic.METHODS[0], clip=clip, sharpness=sharpness),
+                float(fps) if fps else float(H3_FPS), small_only=_ic.is_ic(method))
             report += note
         return (img.float().cpu(), audio if audio is not None else silent_audio(n, H3_FPS),
                 report)
+
+
+FACE_PASS_MODES = ("auto", "on", "off")
+FACE_PASS_TIP = (
+    "The small-face close-up re-draw (faces about 280 px tall or less in the output). "
+    "auto = with regen2k only, as before. on = also under ic: there only faces under "
+    "about 220 px, at most 2, drawn by Regen2K (ic keeps larger faces well and costs "
+    "more). off = never, which saves its time. Needs opencv-python; the YuNet face "
+    "detector (232 KB) ships in this folder's models/.")
+
+
+def face_pass_on(face_pass, method, denoise):
+    """Whether the close-up pass runs: off/denoise 0/face_pass.FACE_PASS False = never;
+    on = under either method; auto = Regen2K only (ic keeps faces from the draft)."""
+    if float(denoise) <= 0.0 or not _fp.FACE_PASS or str(face_pass) == "off":
+        return False
+    return str(face_pass) == "on" or not _ic.is_ic(method)
+
+
+def close_up_strength(method, denoise):
+    """The close-ups are always Regen2K: under ic `denoise` is the IC strength, so
+    they take Regen2K's own default instead."""
+    return REGEN2K_DEFAULT_STRENGTH if _ic.is_ic(method) else float(denoise)
 
 
 def close_up_fn(vae, model, upscale_model, denoise, lora, tile_tokens, sampler_name,
@@ -740,12 +801,11 @@ def redraw(model, video, n, src_size, upscale_model, megapixels, denoise, lora,
         model = nodes.LoraLoaderModelOnly().load_lora_model_only(
             model, eff_lora, eff_strength)[0]
         lora_tag = f"{eff_lora} @ {eff_strength:g}"
-    # As upsample_chain: port dense LoRA AdaLN patches (pruned DiTs).
-    fix = getattr(nodes, "NODE_CLASS_MAPPINGS", {}).get("H3AdaLNLoRAFix")
-    if fix is not None and hasattr(model, "patches"):
+    # As upsample_chain: port dense LoRA AdaLN patches (pruned DiTs) via built-in MIT htc_adaln.
+    if hasattr(model, "patches"):
         try:
-            res = fix.execute(model=model, mode="port")
-            model = (res.args if hasattr(res, "args") else tuple(res))[0]
+            from . import htc_adaln as _adaln
+            model, _rep = _adaln.fix_model(model, mode="port")
         except Exception:
             pass
 
@@ -889,6 +949,7 @@ class HTCVideoUpsamplerToFile:
         req["sharpness"] = base["required"]["sharpness"]  # appended after method
         opt = {k: v for k, v in base["optional"].items()
                if k in ("audio_vae", "conditioning", "clip")}
+        opt["face_pass"] = base["optional"]["face_pass"]  # after clip: slots keep their place
         return {"required": req, "optional": opt,
                 "hidden": {"prompt": "PROMPT", "extra_pnginfo": "EXTRA_PNGINFO"}}
 
@@ -908,7 +969,7 @@ class HTCVideoUpsamplerToFile:
             redraw_steps=REDRAW_STEPS[0], frame_gen="off",
             codec="auto", quality="max", filename_prefix="video/H3_upsampled",
             frame_rate=FRAME_RATES[0], reuse_encoded=True, method=_ic.METHODS[0],
-            sharpness=_tu.SHARPNESS,
+            sharpness=_tu.SHARPNESS, face_pass="auto",
             audio_vae=None, conditioning=None, clip=None, prompt=None, extra_pnginfo=None):
         import hashlib
         import json
@@ -918,6 +979,10 @@ class HTCVideoUpsamplerToFile:
         check_vae(vae)
         if _ic.is_ic(method) and float(denoise) > 0.0:
             _ic.preflight(clip, lora, model=model)
+            if face_pass_on(face_pass, method, denoise):
+                # the close-ups are Regen2K: fail now, not after the ic pass
+                import folder_paths  # noqa: PLC0415
+                folder_paths.get_full_path_or_raise("loras", REGEN2K_DEFAULT_LORA)
         t0 = time.perf_counter()
         to_24 = str(frame_rate) != FRAME_RATES[0]
         src = _video_file(video)
@@ -977,21 +1042,22 @@ class HTCVideoUpsamplerToFile:
         del lat
         out_w, out_h = int(vid.shape[4]) * _tu.SPATIAL, int(vid.shape[3]) * _tu.SPATIAL
         slices = decode_slices(vae.decode, vid, n)
-        # IC keeps faces from the draft: the small-face close-ups are Regen2K's fix
-        if float(denoise) > 0.0 and _fp.FACE_PASS and not _ic.is_ic(method):
+        # auto: Regen2K only (IC keeps faces from the draft); on: under ic too
+        if face_pass_on(face_pass, method, denoise):
             # Small faces: found and cut from the source in two more reads of the
             # file (nothing held but the crops), re-drawn as close-ups, pasted
             # into each decoded slice on its way to the encoder.
             sx, sy = out_w / float(src_size[0]), out_h / float(src_size[1])
             dets = _fp.detect_batches(source_batches())
-            jobs = _fp.select(dets, n, (sx + sy) / 2.0) if dets is not None else []
+            jobs = (_fp.select(dets, n, (sx + sy) / 2.0, small_only=_ic.is_ic(method))
+                    if dets is not None else [])
             if jobs:
                 crops = _fp.crops_from_batches(jobs, source_batches())
                 _fp.render(jobs, crops, close_up_fn(
-                    vae, model, upscale_model, denoise, lora, tile_tokens, sampler_name,
-                    redraw_seed, audio, audio_vae, fps, attention, chunk_join, chunking,
-                    tiling, redraw_start, redraw_steps, method=method, clip=clip,
-                    sharpness=sharpness), fps)
+                    vae, model, upscale_model, close_up_strength(method, denoise), lora,
+                    tile_tokens, sampler_name, redraw_seed, audio, audio_vae, fps, attention,
+                    chunk_join, chunking, tiling, redraw_start, redraw_steps,
+                    method=_ic.METHODS[0], clip=clip, sharpness=sharpness), fps)
                 del crops
                 slices = _paste_stream(slices, jobs, sx, sy)
             if dets is not None:
