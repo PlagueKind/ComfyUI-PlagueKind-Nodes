@@ -172,6 +172,12 @@ class H3_refmod_loader:
             print(f"[PlagueKind | H3_refmod_loader] {_BACKING_NODE_KEY}.load() failed: {e}")
             return ([], "")
 
+        if not hint and mods:
+            print(f"[PlagueKind | H3_refmod_loader] prompt_hint is empty: none of the loaded mods "
+                  f"have a description. Fill the 'description' field when creating the RefMod "
+                  f"(Create/Extract/Master) and re-save it; the STRING output is only non-empty "
+                  f"when at least one loaded mod carries a description.")
+
         return (mods, hint)
 
 
