@@ -257,6 +257,19 @@ def _new_state():
                               # comfy_kitchen engine's protected-block reorder,
                               # when it's actually run-invariant (see
                               # _ck_sol_attn's `cacheable` check below).
+        "pooled": {},        # (block, n, uuids) -> (kmean, vscale) f32 [H,D]
+                              # buffers for the streaming path's previous-step
+                              # statistics (native sol_attn_chunked pattern;
+                              # allocated once under pause_malloc_graph,
+                              # updated in place with copy_ afterwards).
+        "plans": {},         # (spans, n, device) -> cached producer row-order
+                              # plan for the streaming path (bounded LRU; the
+                              # spans are layout-driven, so plans are safe to
+                              # keep across runs).
+        "freqs_plan": None,  # (weakref(rope_freqs), plan, reordered freqs)
+                              # one-time cache for the streaming path's
+                              # rope-frequency reorder (the native's own
+                              # plan_rope_freqs trick).
     }
 
 
@@ -435,7 +448,7 @@ def _ck_protected_block_set(qb, kb, NK, prefix, protected_ranges,
 def _ck_sol_attn(qb, kb, vb, topk_ratio, prefix, protected_ranges,
                  reference_ranges, reference_sparsity, stabilize_motion,
                  qk_scale, tail_correction=True, token_aug=0, ref_bias=0.0,
-                 state=None):
+                 state=None, spark=False):
     """Route through comfy_kitchen's real compiled sol_attn kernel (see
     Comfy-Org/ComfyUI PR #16072, comfy_kitchen>=0.2.32) instead of this
     package's own Triton path -- real CUDA int8 compute and a built-in
@@ -506,6 +519,27 @@ def _ck_sol_attn(qb, kb, vb, topk_ratio, prefix, protected_ranges,
     reference blocks (reference_protection Off, or the Light quota dropped
     them). Prefix/audio-only sinks keep a zero bias. The argument is
     feature-detected like token_aug, and ignored by the triton engine.
+
+    ``spark`` (the node's third engine value, needs
+    comfy-kitchen>=0.2.43) passes ``key_order_from`` -- the Spark-Attn key
+    grouping (arXiv 2611.24256): rows below that point keep their place,
+    and every head's rows from it on are regrouped so each 64-token block
+    holds similar keys (the kernel's Spark-Reblock: features are the unit
+    keys under the queries' covariance in their top principal subspace,
+    recursively split along each node's principal directions), so topk's
+    per-block selection routes more accurately than against fixed raster
+    blocks; with the key order active the kernel's pooled tail becomes one
+    summary per QUERY ROW (Spark-Reweight, the kernel's tail mode 2)
+    instead of one per query block. ``key_order_from`` counts the reordered
+    sequence, so the protected sink (if any) sits at the front and the
+    grouping starts at ``len(protected_blocks) * 64`` -- with everything
+    protected there is nothing left to group, and the argument is left off.
+    The kernel's key order cannot be combined with ``token_aug``,
+    ``key_bias``, ``q_offset``, ``block_len`` or ``coarse_gate``, so
+    ``token_aug`` and ``ref_bias`` are ignored under spark with one-time
+    warnings each; on a wheel predating the argument the call runs without
+    the regrouping instead of failing (one-time warning, plain
+    comfy_kitchen semantics).
     """
     import comfy_kitchen as ck   # ImportError -> caller's except -> dense()
 
@@ -600,53 +634,687 @@ def _ck_sol_attn(qb, kb, vb, topk_ratio, prefix, protected_ranges,
         (t.to(torch.bfloat16) if cast else t) for t in (qb, kb, vb)
     )
 
-    # token_aug (0 or a multiple of 64 up to 256): up to this many
-    # individual tokens per query block -- the highest-scoring ones outside
-    # the routed blocks -- attended exactly. A newer sol_attn argument, so
-    # it is feature-detected rather than pinned: older wheels log a one-time
-    # warning and run without it instead of a TypeError falling the run to
-    # dense.
-    extra = {}
-    if token_aug:
-        if "token_aug" in _ck_sol_attn_params():
-            extra["token_aug"] = int(token_aug)
-        else:
-            _ck_warn_once(
-                "token_aug",
-                "token_aug needs a newer comfy_kitchen whose sol_attn exposes "
-                "that argument; it is ignored here (the installed kernel "
-                "predates it).")
+    # The spark engine's key order (key_order_from, needs
+    # comfy-kitchen>=0.2.43) is the kernel's Spark-Attn grouping: rows
+    # below the protected sink keep their place, every other row is
+    # regrouped per head into similar-key 64-blocks, and the pooled tail
+    # runs per query row. It cannot share the call with token_aug or
+    # key_bias, so those are warned-and-dropped there instead of thrown.
+    order_supported = "key_order_from" in _ck_sol_attn_params()
+    if spark and not order_supported:
+        _ck_warn_once(
+            "spark_wheel",
+            "the spark engine needs comfy-kitchen>=0.2.43 (sol_attn's "
+            "key_order_from / Spark-Attn support); this wheel predates it, "
+            "so the call runs without the key regrouping (plain "
+            "comfy_kitchen semantics).")
+        spark = False
 
-    # ref_bias: a natural-log weight floor on the reference keys, attached
-    # per FINAL position -- position p holds original block
-    # protected_blocks[p] (true in the reorder case by construction, and in
-    # the identity-skip case because the protected set IS [0, M)). Only
-    # blocks that START inside a reference range get the boost; prefix and
-    # audio sinks stay zero (protected, but not references).
-    if ref_bias > 0:
-        if "key_bias" in _ck_sol_attn_params():
-            bias = torch.zeros(LK, device=qb.device, dtype=torch.float32)
-            for pos, b in enumerate(protected_blocks or ()):
-                if any(
-                    rs <= b * _CK_BLOCK < re
-                    for rs, re in (reference_ranges or ())
-                ):
-                    bias[pos * _CK_BLOCK:min(LK, (pos + 1) * _CK_BLOCK)] = (
-                        float(ref_bias))
-            if bias.any():
-                extra["key_bias"] = bias
-        else:
+    extra = {}
+    if spark:
+        if token_aug:
             _ck_warn_once(
-                "ref_bias",
-                "ref_bias needs a newer comfy_kitchen whose sol_attn accepts "
-                "key_bias; it is ignored here (the installed kernel predates "
-                "it).")
+                "spark_token_aug",
+                "token_aug cannot be combined with the spark engine's key "
+                "grouping (key_order_from) and is ignored in that engine.")
+        if ref_bias > 0:
+            _ck_warn_once(
+                "spark_ref_bias",
+                "ref_bias (key_bias) cannot be combined with the spark "
+                "engine's key grouping (key_order_from) and is ignored in "
+                "that engine.")
+        # The protected set (if any) sits at the front as the sink and
+        # keeps its original rows below key_order_from; Spark-Reblock
+        # groups every row after it. Nothing protected -> the whole
+        # sequence groups. Everything protected -> nothing left to group.
+        start = (len(protected_blocks) * _CK_BLOCK) if protected_blocks else 0
+        if start < LK:
+            extra["key_order_from"] = start
+    else:
+        # token_aug (0 or a multiple of 64 up to 256): up to this many
+        # individual tokens per query block -- the highest-scoring ones
+        # outside the routed blocks -- attended exactly. A newer sol_attn
+        # argument, so it is feature-detected rather than pinned: older
+        # wheels log a one-time warning and run without it instead of a
+        # TypeError falling the run to dense.
+        if token_aug:
+            if "token_aug" in _ck_sol_attn_params():
+                extra["token_aug"] = int(token_aug)
+            else:
+                _ck_warn_once(
+                    "token_aug",
+                    "token_aug needs a newer comfy_kitchen whose sol_attn exposes "
+                    "that argument; it is ignored here (the installed kernel "
+                    "predates it).")
+
+        # ref_bias: a natural-log weight floor on the reference keys, attached
+        # per FINAL position -- position p holds original block
+        # protected_blocks[p] (true in the reorder case by construction, and in
+        # the identity-skip case because the protected set IS [0, M)). Only
+        # blocks that START inside a reference range get the boost; prefix and
+        # audio sinks stay zero (protected, but not references).
+        if ref_bias > 0:
+            if "key_bias" in _ck_sol_attn_params():
+                bias = torch.zeros(LK, device=qb.device, dtype=torch.float32)
+                for pos, b in enumerate(protected_blocks or ()):
+                    if any(
+                        rs <= b * _CK_BLOCK < re
+                        for rs, re in (reference_ranges or ())
+                    ):
+                        bias[pos * _CK_BLOCK:min(LK, (pos + 1) * _CK_BLOCK)] = (
+                            float(ref_bias))
+                if bias.any():
+                    extra["key_bias"] = bias
+            else:
+                _ck_warn_once(
+                    "ref_bias",
+                    "ref_bias needs a newer comfy_kitchen whose sol_attn accepts "
+                    "key_bias; it is ignored here (the installed kernel predates "
+                    "it).")
 
     out = ck.sol_attn(
         qc, kc, vc, scale=qk_scale, sink_blocks=sink_blocks, sink_q=[0, 0],
         topk_ratio=topk_ratio, tail=bool(tail_correction), **extra
     )
     return out.to(qb.dtype) if cast else out
+
+
+# ============================================================================
+# Streaming (block-level) sparse path for the comfy_kitchen and spark
+# engines.
+#
+# The long-video crash (2026-12-10, step-0 free-path abort under the dynamic
+# VRAM loader's staging storm) traced to this path's model-level footprint:
+# the model materializes full q/k/v (~1.6 GB at 2MP/24s) plus this pack's
+# per-layer machinery, while the core's own H3 sparse node streams qkv in
+# 4K-token producer slices straight into the kernel (full Q/K/V never
+# built, ~1 GB of short-lived churn) and survives the same render. This
+# section ports the comfy_kitchen/spark engines onto that architecture --
+# the core's h3_sparse_attention + make_h3_block_patch as the template --
+# with this pack's feature set on top:
+#
+#   * the protected set (prefix + protect_audio spans + reference
+#     protection, the model-level path's exact spans) is expressed as the
+#     PRODUCER'S ROW ORDER: protected rows are projected first, so the
+#     kernel's single contiguous sink_blocks range covers them with no
+#     materialized k/v reorder copy (the 1 GB pair the model-level path
+#     paid per layer when the set was multi-span);
+#   * spark's key_order_from points at the first row after that protected
+#     sink, exactly as the model-level path computes it;
+#   * the previous step's kmean/vscale ride along per conditioning branch
+#     (the kernel's own streaming statistics: the first call for a branch
+#     measures, every later call reuses);
+#   * rope and the q/k rms-norms run INSIDE the kernel (it takes
+#     rope_freqs + the norm weights), so the block hands it raw qkv
+#     projections only;
+#   * the output is restored to the original row order IN PLACE (a rotation
+#     per non-leading protected span, a few-K-row clone each -- not a
+#     whole-output temp) before the block's own out_proj.
+#
+# triton stays on the model-level path (its pooled selection needs the full
+# key statistics and has no kernel-side equivalent); dense steps, short
+# sequences, batch>1, non-H3 models, and old-wheel fallbacks all route
+# through the model-level override's dense gate exactly as before, because
+# the block patch declines a block precisely when that gate would (both
+# read the same transformer_options the wrapper sets).
+# ============================================================================
+
+_SLA_PRODUCER_CHUNK = 4096
+_SLA_PLAN_CACHE = 4
+_SLA_CHUNKED_PARAMS = None
+_SLA_CHUNKED_ORDER = None
+
+
+def _sla_chunked_params():
+    """The installed sol_attn_chunked's parameter set, probed once -- the
+    same feature-detection pattern as _ck_sol_attn_params, against the
+    CHUNKED kernel (its argument set is what this section passes)."""
+    global _SLA_CHUNKED_PARAMS
+    if _SLA_CHUNKED_PARAMS is None:
+        try:
+            import inspect
+            import comfy_kitchen as ck
+            _SLA_CHUNKED_PARAMS = (
+                set(inspect.signature(ck.sol_attn_chunked).parameters)
+                if hasattr(ck, "sol_attn_chunked") else set()
+            )
+        except Exception:                          # noqa: BLE001
+            _SLA_CHUNKED_PARAMS = set()
+    return _SLA_CHUNKED_PARAMS
+
+
+def _sla_chunked_supports_order():
+    """key_order_from on the chunked kernel (the spark engine's grouping)
+    needs the 0.2.43 ordering family there too, not just on sol_attn."""
+    global _SLA_CHUNKED_ORDER
+    if _SLA_CHUNKED_ORDER is None:
+        _SLA_CHUNKED_ORDER = "key_order_from" in _sla_chunked_params()
+    return _SLA_CHUNKED_ORDER
+
+
+def _comfy_cast_weight(weight, device):
+    """``comfy.model_management.cast_to`` with a pass-through fallback.
+    Under the dynamic VRAM loader the norm weights may sit in a staged
+    state (the vbar arena's own bookkeeping); ``cast_to`` is the core's
+    own bridge for exactly that -- the native h3_sparse_attention passes
+    its q/k norm weights to the kernel through the same call."""
+    try:
+        import comfy.model_management as mm
+        return mm.cast_to(weight, device=device)
+    except Exception:                          # noqa: BLE001
+        return weight
+
+
+class _SLAPatch:
+    """The streaming path's per-model configuration + shared run state.
+
+    ``state`` is the SAME dict the model-level override and the per-step
+    wrapper close over (one run's counters, one set of warnings, the
+    pooled statistics and row plans) -- the block patch, the override and
+    the wrapper must all agree, and sharing the dict is what makes their
+    dense/sparse boundaries coincide by construction.
+    """
+
+    def __init__(self, state, engine, sparsity_ratio, min_seq_len,
+                 protect_audio, reference_sparsity, tail_correction,
+                 token_aug, ref_bias, stabilize_motion):
+        self.state = state
+        self.engine = engine
+        self.sparsity_ratio = sparsity_ratio
+        self.min_seq_len = min_seq_len
+        self.protect_audio = protect_audio
+        self.reference_sparsity = reference_sparsity
+        self.tail_correction = tail_correction
+        self.token_aug = token_aug
+        self.ref_bias = ref_bias
+        self.stabilize_motion = stabilize_motion
+        self._warned = set()
+
+    def warn_once(self, key, message):
+        if key not in self._warned:
+            self._warned.add(key)
+            log.warning("[H3Utils] SLA: %s", message)
+
+
+def _sla_stream_eligible(spatch, to, h, head_dim):
+    """May this block run the streaming kernel? Returns a reason string,
+    None when eligible. Every check mirrors the model-level override's
+    dense gate on the same inputs, so a block this declines is dense-
+    eligible there (and vice versa) -- the two paths can never disagree on
+    who runs sparse.
+
+    The extra checks beyond the model-level gate are the chunked kernel's
+    own constraints: B=1 (its producer form), the H3 head width, and the
+    compiled kernel's availability on this device. A batch>1 H3 render
+    (exotic; the pipeline is B=1) declines here and the model-level
+    override takes the call on the full q/k/v path, exactly as pre-port.
+    """
+    if to.get("_h3sla_dense", False):
+        return "dense step"
+    if 1.0 - spatch.sparsity_ratio >= 1.0:
+        return "sparsity 0.0 (dense by definition)"
+    # The H3 block input is 2D [n, hidden]: the model is batch-1 internally
+    # (its residual stream carries no batch dimension -- the native core
+    # path indexes its token slices the same way). Any other shape is not
+    # the H3 block contract and declines here for the model-level path.
+    if h.dim() != 2:
+        return "h dim %d (the H3 block input is [S, hidden]; the model-level path takes the call)" % h.dim()
+    S = h.shape[0]
+    if h.dtype not in _OK_DTYPES:
+        return "dtype %s (kernel takes bf16/fp16)" % h.dtype
+    if head_dim != _H3_HEAD_DIM:
+        return "head_dim %d (H3 is %d)" % (head_dim, _H3_HEAD_DIM)
+    if S < spatch.min_seq_len:
+        return "S=%d < min_seq_len=%d" % (S, spatch.min_seq_len)
+    if not _sla_chunked_params():
+        return "no compiled sol_attn_chunked kernel (comfy_kitchen missing?)"
+    try:
+        import comfy_kitchen as ck
+        if not ck.sol_attn_is_available(h.device, head_dim):
+            return "no sol_attn kernel for head_dim %d on this device" % head_dim
+    except Exception:                          # noqa: BLE001
+        return "sol_attn availability check failed"
+    return None
+
+
+def _sla_merge_spans(spans):
+    """Sort and merge the protected token spans into disjoint, non-adjacent
+    (start, stop) pairs. Returns [] when nothing is protected."""
+    if not spans:
+        return []
+    out = []
+    for a, b in sorted(spans):
+        if not out or a > out[-1][1]:
+            out.append([a, b])
+        else:
+            out[-1][1] = max(out[-1][1], b)
+    return [(a, b) for a, b in out if b > a]
+
+
+def _sla_light_reference_blocks(spatch, attn, h, reference_ranges, device):
+    """The Light reference tier for the streaming path: the best-scoring
+    ``reference_sparsity`` fraction of each reference range, as token
+    spans. The model-level tier ranks with the normed/rotated full q/k;
+    this path never materializes those, so the disclosed approximation
+    runs the SAME query-averaged pooled ranker (_ck_rank_blocks_globally)
+    on the raw qkv projections of the reference rows (a bounded slice each)
+    with the query population as the first producer chunk's rows -- the
+    exact prefix queries, which are the rows that anchor references. One
+   -time warning says so plainly."""
+    spatch.warn_once(
+        "streaming_light",
+        "reference_protection's Light tier runs on the streaming engine's "
+        "query-averaged ranking over the RAW qkv projections (query "
+        "population: the first producer chunk's rows), not the model-level "
+        "path's normed full-q/k ranking -- a coarser approximation of the "
+        "same 'best % of every reference range' guarantee.")
+    rows_count = h.shape[0]
+    q_rows = torch.arange(min(_SLA_PRODUCER_CHUNK, rows_count), device=device)
+    qkv_q = attn.qkv_proj(h[q_rows])
+    q_g = qkv_q.view(q_rows.numel(), 3, attn.heads, attn.head_dim)[:, 0].unsqueeze(0)
+    qk_scale = attn.head_dim ** -0.5
+    spans = []
+    for first, last in get_reference_quota_block_ranges(
+            reference_ranges, 0, (), _CK_BLOCK,
+            (rows_count + _CK_BLOCK - 1) // _CK_BLOCK):
+        block_count = last - first
+        keep = get_reference_quota_keep_count(block_count, spatch.reference_sparsity)
+        if keep <= 0:
+            continue
+        r0, r1 = first * _CK_BLOCK, min(rows_count, last * _CK_BLOCK)
+        qkv_r = attn.qkv_proj(h[r0:r1])
+        k_g = qkv_r.view(r1 - r0, 3, attn.heads, attn.head_dim)[:, 1].unsqueeze(0)
+        order = _ck_rank_blocks_globally(q_g, k_g, 0, block_count, qk_scale)
+        for b in order[:keep]:
+            spans.append((r0 + b * _CK_BLOCK, r0 + min(r1 - r0, (b + 1) * _CK_BLOCK)))
+    return spans
+
+
+def _sla_protected_spans(spatch, to, n, attn, h):
+    """The protected token spans in original order -- the model-level path's
+    protected block SET, in token units: the exact prefix, protect_audio's
+    language/audio spans, and the reference protection (Heavy folded in
+    exactly; Light ranked per call; Off contributes nothing). Content-
+    independent except for the Light tier (its ranking depends on this
+    call's content and is never plan-cached, the model-level path's
+    ``cacheable`` rule made explicit)."""
+    spans = []
+    prefix = int(to.get("_h3sla_prefix", 0) or 0)
+    if 0 < prefix <= n:
+        # prefix == n (the whole sequence is the exact prefix -- a
+        # short-of-video layout) protects everything: the model-level
+        # path's "everything pinned" case, kept exact here as well.
+        spans.append((0, min(prefix, n)))
+    if spatch.protect_audio:
+        spans.extend((a, b) for a, b in (to.get("_h3sla_protected_ranges") or ()))
+    if spatch.reference_sparsity is not None:
+        ref_ranges = to.get("_h3sla_reference_ranges") or ()
+        if ref_ranges:
+            if spatch.reference_sparsity <= 0.0:
+                # Heavy Enforcement: every block in the ranges qualifies for
+                # every query -- exact, layout-driven, plan-cacheable.
+                spans.extend((int(a), int(b)) for a, b in ref_ranges)
+            else:
+                spans.extend(_sla_light_reference_blocks(
+                    spatch, attn, h, ref_ranges, h.device))
+    return _sla_merge_spans(spans)
+
+
+def _sla_row_plan(spatch, spans, n, device):
+    """The cached producer row order for a protected span set, plus its
+    in-place restore description. Key: (spans, n, device) -- layout-driven,
+    identical across every layer and step of the same generation, so it is
+    built ONCE (under the malloc-graph pause, the #16148 pattern: a tensor
+    that becomes long-lived by being stored must not look like a rogue
+    allocation to the compiler's graph) and reused after; the cache is
+    bounded like the core's own plan cache.
+
+    The row order puts the protected spans (original relative order) at the
+    front and every other row after them in original relative order -- the
+    kernel's sink_blocks=[0, M) then covers the whole set, and the output's
+    rows come back in that order. ``restore`` holds, per span, its position
+    in the kernel's row order; _sla_restore_rows undoes the pull-to-front
+    with one contiguous rotation per non-leading span. The everyday
+    configuration -- the protected set already the leading contiguous run
+    (the model-level path's identity-skip case) -- is the identity and
+    restores for free."""
+    state = spatch.state
+    key = (tuple(spans), n, str(device))
+    cached = state["plans"].get(key)
+    if cached is not None:
+        return cached
+    if spans:
+        src = [i for s, e in spans for i in range(s, e)]
+        used = set(src)
+        src.extend(i for i in range(n) if i not in used)
+    else:
+        src = None
+    with pause_malloc_graph():
+        if src is None:
+            inv_t = None
+            rows = [slice(0, n)]
+        else:
+            inv = [0] * n
+            for new_pos, old in enumerate(src):
+                inv[old] = new_pos
+            src_t = torch.tensor(src, dtype=torch.int32, device=device)
+            inv_t = torch.tensor(inv, dtype=torch.int32, device=device)
+            # Producer chunks: 4096-aligned boundaries in the EMISSION
+            # stream (which is what the kernel's 64-aligned-starts rule
+            # counts); a chunk whose rows are contiguous in the original
+            # space is a plain slice (no index copy), a gather otherwise --
+            # the core's own plan["rows"] technique verbatim.
+            rows = []
+            for c0 in range(0, n, _SLA_PRODUCER_CHUNK):
+                c = src_t[c0:c0 + _SLA_PRODUCER_CHUNK]
+                if c.numel() and bool((c.diff() == 1).all()):
+                    rows.append(slice(int(c[0]), int(c[-1]) + 1))
+                else:
+                    rows.append(c)
+        span_starts = [0]
+        for s, e in spans:
+            span_starts.append(span_starts[-1] + (e - s))
+        plan = {
+            "spans": tuple(spans),
+            "src_is_identity": src is None,
+            "n": n,
+            "inv": inv_t,
+            "rows": rows,
+            "span_starts": tuple(span_starts),
+            "n_prot_blocks": (
+                (sum(e - s for s, e in spans) + _CK_BLOCK - 1) // _CK_BLOCK
+                if spans else 0
+            ),
+        }
+    while len(state["plans"]) >= _SLA_PLAN_CACHE:
+        state["plans"].pop(next(iter(state["plans"])))
+    state["plans"][key] = plan
+    return plan
+
+
+def _sla_restore_rows(out, plan):
+    """Undo the producer's row order IN PLACE. The row order is the
+    protected spans (original relative order) followed by the complement
+    (original relative order); its inverse is a sequence of contiguous-
+    block rotations -- one per non-leading span, applied from the LAST to
+    the first so each rotation sees a clean region -- and each rotation
+    clones only the span's own rows (a few K rows at most) rather than a
+    whole-output temp. Rows after the last protected span never move at
+    all. The identity plan (no protected rows, or the protected set already
+    leading) is a no-op."""
+    if plan["src_is_identity"]:
+        return
+    starts = plan["span_starts"]
+    for k in range(len(plan["spans"]) - 1, -1, -1):
+        s, e = plan["spans"][k]
+        p = starts[k]
+        a = e - s
+        if s == p:
+            continue                       # already leading (or first span)
+        # Region [p, s+a) currently holds [the span's rows | the rows the
+        # span pushed out of [p, s)); the target is [those rows | the
+        # span]. The rotation goes through a region-sized clone (the span
+        # plus the rows between the previous protected span and this one --
+        # a few K rows in practice, a short-lived temp freed at the end of
+        # the call): torch's copy_ rejects overlapping views outright, so
+        # an in-region in-place shift is off the table, and the clone keeps
+        # every copy trivially non-overlapping.
+        region = out[p:s + a]
+        tmp = region.clone()
+        region[:s - p].copy_(tmp[a:])
+        region[s - p:].copy_(tmp[:a])
+
+
+def _sla_plan_rope_freqs(spatch, rope_freqs, plan):
+    """The kernel rotates rows in the emission order, so the frequencies
+    must arrive rotated the same way. A [1, n, ...] float gather -- small
+    by an order of magnitude against anything this section avoids --
+    rebuilt only when the live rope_freqs tensor or the plan changes
+    (same weakref-cache trick as the core's own plan_rope_freqs; a new
+    tensor every step means a rebuild per step, which is the native's own
+    cost for this line)."""
+    if plan["src_is_identity"]:
+        return rope_freqs
+    import weakref
+    n = rope_freqs.shape[1]
+    hit = spatch.state["freqs_plan"]
+    if hit is not None and hit[0]() is rope_freqs and hit[1] is plan:
+        return hit[2]
+    padded = rope_freqs.new_zeros((1, n) + tuple(rope_freqs.shape[2:]))
+    padded[0, plan["inv"]] = rope_freqs[0]
+    spatch.state["freqs_plan"] = (weakref.ref(rope_freqs), plan, padded)
+    return padded
+
+
+def _sla_pooled_stats(spatch, key, heads, device):
+    """This branch's previous-step (kmean, vscale) buffers -- the kernel's
+    own streaming statistics: the FIRST call for a key passes kmean=None
+    and the producer runs twice (measure, then quantize, the one-time cost
+    the native documents); every later call rides on the previous step's
+    numbers. Allocated once under the malloc-graph pause (they outlive the
+    step -- exactly the long-lived-stored case the #16148 pattern exists
+    for), updated in place with copy_ on every call (a fixed-address write
+    is what a captured graph replay needs, so it needs no pausing)."""
+    state = spatch.state
+    pooled = state["pooled"].get(key)
+    first = pooled is None
+    if first:
+        with pause_malloc_graph():
+            pooled = (
+                torch.empty((heads, _H3_HEAD_DIM), dtype=torch.float32,
+                            device=device),
+                torch.empty((heads, _H3_HEAD_DIM), dtype=torch.float32,
+                            device=device),
+            )
+            state["pooled"][key] = pooled
+    return pooled, first
+
+
+def h3_sla_sparse_attention(attn, h, rope_freqs, to, spatch, block_index):
+    """One H3 block's attention through the streaming sparse kernel -- the
+    drop-in contract of the block's own attention function (raw block input
+    in, out_proj'd original-row-order result out). Returns None when the
+    call must run dense instead; the caller's dense hand-off then reaches
+    the model-level override, whose gate agreed by construction.
+
+    ``transformer_options`` carries the wrapper's per-step data -- the
+    protected spans (``_h3sla_protected_ranges``), the prefix
+    (``_h3sla_prefix``), the reference ranges (``_h3sla_reference_ranges``)
+    and the dense-step flag (``_h3sla_dense``) -- the same dict the
+    model-level override reads, which is how the two paths stay in
+    agreement about who runs sparse."""
+    import comfy_kitchen as ck   # ImportError -> caller's dense hand-off
+
+    if _sla_stream_eligible(spatch, to, h, attn.head_dim) is not None:
+        return None
+
+    S = h.shape[0]                      # 2D [S, hidden] (eligibility-checked)
+    H, D = attn.heads, attn.head_dim
+    device = h.device
+    topk_ratio = 1.0 - spatch.sparsity_ratio
+
+    if spatch.ref_bias > 0:
+        spatch.warn_once(
+            "streaming_ref_bias",
+            "ref_bias (key_bias) is not a sol_attn_chunked parameter and is "
+            "ignored on the streaming path; calls short of min_seq_len still "
+            "run the model-level comfy_kitchen path with ref_bias applied.")
+    if spatch.stabilize_motion:
+        spatch.warn_once(
+            "stabilize_motion",
+            "stabilize_motion has no equivalent in the comfy_kitchen engine "
+            "(routing is stateless per call) and is ignored here.")
+
+    # --- the protected set, in original token order
+    spans = _sla_protected_spans(spatch, to, S, attn, h)
+    plan = _sla_row_plan(spatch, spans, S, device)
+    n_prot_blocks = plan["n_prot_blocks"]
+
+    # --- the branch's streaming statistics (previous step's kmean/vscale)
+    key = (block_index, S, tuple(to.get("uuids", ())))
+    pooled, first = _sla_pooled_stats(spatch, key, H, device)
+
+    # --- engine-specific call extras
+    extra = {}
+    if spatch.engine == "spark":
+        if not _sla_chunked_supports_order():
+            spatch.warn_once(
+                "spark_wheel",
+                "the spark engine needs comfy-kitchen>=0.2.43's key_order_from "
+                "on the chunked kernel; this wheel predates it, so the call "
+                "runs without the key regrouping (plain comfy_kitchen "
+                "semantics).")
+        else:
+            if spatch.token_aug:
+                spatch.warn_once(
+                    "spark_token_aug",
+                    "token_aug cannot be combined with the spark engine's key "
+                    "grouping (key_order_from) and is ignored in that engine.")
+            if spatch.ref_bias > 0:
+                spatch.warn_once(
+                    "spark_ref_bias",
+                    "ref_bias (key_bias) cannot be combined with the spark "
+                    "engine's key grouping (key_order_from) and is ignored in "
+                    "that engine.")
+            # The protected set (if any) sits at the front as the sink and
+            # keeps its rows below key_order_from; Spark-Reblock groups
+            # every row after it. Nothing protected -> the whole sequence
+            # groups (start 0). Everything protected -> nothing left to
+            # group, and the argument is left off.
+            start = n_prot_blocks * _CK_BLOCK
+            if start < S:
+                extra["key_order_from"] = start
+    elif spatch.token_aug:
+        if "token_aug" in _sla_chunked_params():
+            extra["token_aug"] = int(spatch.token_aug)
+        else:
+            spatch.warn_once(
+                "token_aug",
+                "token_aug needs a newer comfy_kitchen whose sol_attn_chunked "
+                "exposes that argument; it is ignored here (the installed "
+                "kernel predates it).")
+
+    # --- the producer: 4096-token qkv projections in the plan's row order
+    def chunks():
+        for r in plan["rows"]:
+            yield attn.qkv_proj(h[r])
+
+    def run():
+        return ck.sol_attn_chunked(
+            chunks, t=S, h=H,
+            rope_freqs=_sla_plan_rope_freqs(spatch, rope_freqs, plan),
+            qk_norm_weights=(
+                _comfy_cast_weight(attn.q_norm.weight, device),
+                _comfy_cast_weight(attn.k_norm.weight, device)),
+            kmean=None if first else pooled[0],
+            vscale=None if first else pooled[1],
+            scale=D ** -0.5,
+            topk_ratio=topk_ratio,
+            sink_blocks=[0, n_prot_blocks] if n_prot_blocks else [0, 0],
+            sink_q=[0, 0],
+            rope_eps=attn.q_norm.eps,
+            tail=bool(spatch.tail_correction),
+            **extra,
+        )
+
+    try:
+        out, kmean_next, vscale_next = run()
+    except Exception as exc:                     # noqa: BLE001
+        # A failed sparse call must never kill the run: remember the first
+        # failure for the run summary (the model-level path's exact policy)
+        # and hand this call to dense.
+        if spatch.state["failed"] is None:
+            spatch.state["failed"] = "%s: %s" % (exc.__class__.__name__, exc)
+            log.warning(
+                "[H3Utils] SLA: streaming kernel failed (engine=%s, "
+                "block=%d), falling back to dense for the rest of this run: "
+                "%s", spatch.engine, block_index, spatch.state["failed"],
+                exc_info=True,
+            )
+        return None
+    pooled[0].copy_(kmean_next)
+    pooled[1].copy_(vscale_next)
+
+    out = out.view(S, H * D)
+    _sla_restore_rows(out, plan)
+
+    st = spatch.state
+    st["calls"] += 1
+    st["seq"] = S
+    # Nominal bookkeeping for the run summary: the kernel routes its own
+    # per-query-block topk internally (topk_ratio of the 64-block grid), so
+    # the counted figure is the nominal kept fraction plus the always-exact
+    # protected blocks -- the same quantity the model-level path reports.
+    n_blocks = (S + _CK_BLOCK - 1) // _CK_BLOCK
+    st["kept"] = max(st["kept"], int(topk_ratio * n_blocks) + n_prot_blocks)
+    st["blocks"] = max(st["blocks"], n_blocks)
+    st["pinned"] = n_prot_blocks
+
+    return attn.out_proj(out)
+
+
+def make_h3_sla_block_patch(block, block_index, spatch):
+    """The block-level swap (the core's make_h3_block_patch, verbatim in
+    shape): the block runs with its attention function replaced by the
+    streaming path when eligible; otherwise it runs exactly as the model
+    would (the model-level override's dense gate then finishes the job, on
+    the dense_backend pin). A mid-call decline (the gate passed at block
+    entry but not at the attention call -- a dtype edge in practice) falls
+    back the same way, with the original block call as the last resort."""
+    attn = block.attn
+    original_block = None
+
+    def attention(h, rope_freqs=None, transformer_options={}):
+        out = h3_sla_sparse_attention(attn, h, rope_freqs, transformer_options,
+                                      spatch, block_index)
+        if out is not None:
+            return out
+        # Dense hand-off: run this block through its OWN attention (which
+        # reaches the model-level override's dense gate), not through the
+        # streaming path again.
+        return _h3_sla_block_dense(original_block, h, rope_freqs,
+                                   transformer_options)
+
+    def block_patch(args, extra):
+        nonlocal original_block
+        original_block = extra["original_block"]
+        to = args.get("transformer_options") or {}
+        reason = _sla_stream_eligible(spatch, to, args["img"], attn.head_dim)
+        if reason is None:
+            args = {**args, "attention": attention}
+        else:
+            spatch.warn_once(
+                ("dense", block_index, reason),
+                "streaming path dense for block %d: %s (the model-level "
+                "dense gate runs the call)" % (block_index, reason))
+        return extra["original_block"](args)
+
+    return block_patch
+
+
+def _h3_sla_block_dense(original_block, h, rope_freqs, transformer_options):
+    """The mid-call dense hand-off: re-enter the ORIGINAL block (its normal
+    attention function, which resolves to the model-level override and its
+    dense_backend-pinned dense path) with this block's inputs. If the
+    original block handle is not available (should not happen: the block
+    patch receives it in every call), the hand-off degrades to the block's
+    current attention function directly."""
+    if original_block is not None:
+        # The original block function's args for H3 double blocks: the
+        # block's own signature, re-entered with the same inputs this call
+        # received (img = the block input h, rope_freqs, transformer_options
+        # as the block itself sees them).
+        try:
+            return original_block({
+                "img": h,
+                "rope_freqs": rope_freqs,
+                "transformer_options": transformer_options,
+            })
+        except Exception:                     # noqa: BLE001
+            pass
+    raise RuntimeError(
+        "[H3Utils] SLA: dense hand-off unavailable (original block handle "
+        "missing); this is a pack-internal error, not a kernel failure.")
 
 
 def _make_override(state, sparsity_ratio, blkq, blkk, min_seq_len,
@@ -676,6 +1344,15 @@ def _make_override(state, sparsity_ratio, blkq, blkk, min_seq_len,
     comfy_kitchen's real compiled sol_attn kernel -- see ``_ck_sol_attn``'s
     docstring for exactly what that engine cannot express relative to
     ``engine="triton"`` (the default, and everything documented above).
+
+    ``engine="spark"`` runs that same compiled kernel with Spark-Attn key
+    grouping (needs comfy-kitchen>=0.2.43): the protected set is still
+    ordered to the front as the sink, and ``key_order_from`` then points at
+    the first row after it, so the kernel's Spark-Reblock regroups every
+    remaining row of each head into 64-token blocks of similar keys and the
+    pooled tail runs per query row (arXiv 2611.24256). ``token_aug`` and
+    ``ref_bias`` are inexpressible alongside the key order and are ignored
+    in that engine with one-time warnings -- see ``_ck_sol_attn``.
 
     ``token_aug`` (0, or a multiple of 64 up to 256) is forwarded to the
     comfy_kitchen engine's sol_attn call only (see ``_ck_sol_attn``); the
@@ -760,7 +1437,7 @@ def _make_override(state, sparsity_ratio, blkq, blkk, min_seq_len,
 
             qk_scale = D ** -0.5
 
-            use_ck = engine == "comfy_kitchen"
+            use_ck = engine in ("comfy_kitchen", "spark")
 
             if use_ck:
                 out = _ck_sol_attn(qb, kb, vb, topk_ratio, prefix,
@@ -768,7 +1445,7 @@ def _make_override(state, sparsity_ratio, blkq, blkk, min_seq_len,
                                    reference_sparsity, stabilize_motion,
                                    qk_scale, tail_correction=tail_correction,
                                    token_aug=token_aug, ref_bias=ref_bias,
-                                   state=state)
+                                   state=state, spark=(engine == "spark"))
                 # comfy_kitchen's sol_attn hardcodes a 64-token block; these
                 # are for the same run-summary stats the Triton path below
                 # reports, not a real selection this file made.
@@ -1287,9 +1964,14 @@ def patch_h3_sla(model, sparsity_ratio=0.90, block_size=64, min_seq_len=8192,
     range at it -- exact for everything except the Light reference tier
     specifically, which becomes a query-averaged approximation instead of
     the Triton engine's true per-query-block selection; see
-    ``_ck_sol_attn``'s docstring for the reasoning. ``stabilize_motion`` has
+    ``_ck_sol_attn``'s docstring for the reasoning. ``"spark"`` (needs
+    comfy-kitchen>=0.2.43) is that same kernel plus Spark-Attn key grouping:
+    the regrouping starts at the first row after the protected sink, the
+    pooled tail runs per query row, and ``token_aug``/``ref_bias`` are
+    ignored there with one-time warnings -- see ``_make_override`` and
+    ``_ck_sol_attn``. ``stabilize_motion`` has
     no equivalent regardless (sol_attn's routing is stateless per call) and
-    is silently ignored with a one-time warning. Both engines fall back to
+    is silently ignored with a one-time warning. All three engines fall back to
     dense the same as any other kernel failure if their kernel is
     unavailable or throws. A saved workflow with the removed ``"hybrid"``
     value is treated as ``"triton"``.
@@ -1390,12 +2072,45 @@ def patch_h3_sla(model, sparsity_ratio=0.90, block_size=64, min_seq_len=8192,
                       reference_quota_enabled=reference_sparsity is not None),
     )
 
+    # The streaming (block-level) path for the compiled engines: for an H3
+    # model, sparse-eligible blocks run the 4K-chunk producer into the
+    # kernel (full Q/K/V never materialized -- the long-video crash fix,
+    # 2026-12-10) instead of the model-level q/k/v path. The model-level
+    # override stays installed above it for everything it always handled:
+    # the triton engine's sparse path, the dense gate and dense_backend
+    # fallback for every engine, short sequences, dense steps, batch>1, and
+    # non-H3 models -- and the block patch declines a block precisely when
+    # that gate would, so the two paths can never disagree on who runs
+    # sparse. Mirrors the core's own H3 sparse install (comfy_extras/
+    # nodes_sparse_attention.py: make_h3_block_patch + set_model_patch_
+    # replace per double_block).
+    streaming_blocks = 0
+    if engine in ("comfy_kitchen", "spark"):
+        try:
+            from comfy.ldm.minimax.model import MiniMaxH3Model
+        except Exception:                              # noqa: BLE001
+            MiniMaxH3Model = None
+        if MiniMaxH3Model is not None:
+            diffusion_model = model.get_model_object("diffusion_model")
+            if isinstance(diffusion_model, MiniMaxH3Model) \
+                    and getattr(diffusion_model, "blocks", None):
+                spatch = _SLAPatch(
+                    state, engine, float(sparsity_ratio), int(min_seq_len),
+                    bool(protect_audio), reference_sparsity,
+                    bool(tail_correction), int(token_aug), float(ref_bias),
+                    bool(stabilize_motion))
+                for i, block in enumerate(diffusion_model.blocks):
+                    patched.set_model_patch_replace(
+                        make_h3_sla_block_patch(block, i, spatch),
+                        "dit", "double_block", i)
+                streaming_blocks = len(diffusion_model.blocks)
+
     log.info(
         "[H3Utils] SLA installed | engine=%s | sparsity=%.2f | BLK=%dx%d | "
         "min_seq_len=%d | dense_last_steps=%d | dense_steps=%s | "
         "dense_backend=%s | protect_audio=%s | reference_protection=%s%s | "
         "disable_fp16_accum=%s | stabilize_motion=%s | tail_correction=%s | "
-        "use_int8_qk=%s | use_int8_pv=%s | token_aug=%d | ref_bias=%.2f",
+        "use_int8_qk=%s | use_int8_pv=%s | token_aug=%d | ref_bias=%.2f%s",
         engine, sparsity_ratio, blkq, blkk, min_seq_len, dense_last_steps,
         sorted(dense_step_set) or "-", dense_backend, protect_audio,
         reference_mode,
@@ -1403,5 +2118,7 @@ def patch_h3_sla(model, sparsity_ratio=0.90, block_size=64, min_seq_len=8192,
         disable_fp16_accum, stabilize_motion, bool(tail_correction),
         bool(use_int8_qk), bool(use_int8_pv), int(token_aug),
         float(ref_bias),
+        (" | streaming on %d H3 blocks" % streaming_blocks)
+        if streaming_blocks else "",
     )
     return patched

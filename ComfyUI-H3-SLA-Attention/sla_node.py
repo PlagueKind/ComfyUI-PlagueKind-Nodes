@@ -248,7 +248,7 @@ class H3SLAAttention(io.ComfyNode):
                         "before trusting it, and expect to possibly hit a "
                         "launch failure on some GPU/Triton combinations before "
                         "it's been shaken out.")),
-                io.Combo.Input("engine", options=["triton", "comfy_kitchen"],
+                io.Combo.Input("engine", options=["triton", "comfy_kitchen", "spark"],
                     default="comfy_kitchen", optional=True,
                     tooltip=(
                         "Which attention implementation runs the sparse path. "
@@ -259,19 +259,47 @@ class H3SLAAttention(io.ComfyNode):
                         "#16072, needs comfy-kitchen>=0.2.32 installed): "
                         "genuine CUDA int8 compute and a built-in pooled tail "
                         "term, but it can only express ONE contiguous "
-                        "protected range, has no reference-quota tier, has no "
-                        "cross-step stabilize_motion, and pins block_size to "
-                        "the kernel's 64-token key blocks (that widget "
-                        "applies to the triton engine only) -- reference_"
-                        "protection, multi-span protect_ranges, and "
-                        "stabilize_motion are silently disabled (one-time log "
-                        "warning each) rather than approximated, and "
-                        "tail_correction/use_int8_qk above are ignored "
-                        "since the real kernel quantizes internally "
-                        "regardless, but now honours tail_correction's "
-                        "on/off setting rather than always applying it. Both "
-                        "fall back to dense the same as any other kernel "
-                        "failure if their kernel is unavailable or throws.")),
+                        "protected range (the protected set is reordered to "
+                        "the front of the sequence), has no cross-step "
+                        "stabilize_motion, and pins block_size to the "
+                        "kernel's 64-token key blocks (that widget applies "
+                        "to the triton engine only) -- reference_protection "
+                        "is honoured (the Light tier is approximated by a "
+                        "query-averaged ranking, one-time log warning), "
+                        "stabilize_motion is ignored with a one-time "
+                        "warning, and tail_correction is passed through to "
+                        "the kernel's built-in pooled term while "
+                        "use_int8_qk is ignored since the real kernel "
+                        "quantizes internally regardless. spark (needs "
+                        "comfy-kitchen>=0.2.43) runs that same compiled "
+                        "kernel, but first regroups every NON-protected row "
+                        "of each head into 64-token blocks of similar keys "
+                        "(Spark-Attn, arXiv 2611.24256: the Spark-Reblock "
+                        "grouping, plus the kernel's per-row summary of the "
+                        "blocks topk leaves out). It keeps the same "
+                        "sparsity_ratio/topk and protected-set semantics: "
+                        "the protected set (protect_audio / "
+                        "reference_protection) stays exact at the front, "
+                        "and the grouping starts at the first row after it; "
+                        "with tail_correction on, the pooled term is one "
+                        "summary per query row instead of per query block. "
+                        "The kernel's key grouping cannot be combined with "
+                        "token_aug or ref_bias, so those two dials are "
+                        "ignored there with a one-time log warning each; on "
+                        "a comfy-kitchen that predates the key-ordering "
+                        "argument the engine runs as plain comfy_kitchen "
+                        "with a one-time warning instead. On H3 models both "
+                        "compiled engines run the streaming path: each block "
+                        "projects 4096-token qkv chunks straight into the "
+                        "kernel's chunked producer (the full Q/K/V is never "
+                        "materialized -- the long-video OOM/crash fix) and "
+                        "the protected set rides the producer's row order, "
+                        "so the first step of a run carries the kernel's "
+                        "one-time measurement pass and ref_bias is ignored "
+                        "there too (short sequences still run the "
+                        "model-level path with it). All three fall "
+                        "back to dense the same as any other kernel failure "
+                        "if their kernel is unavailable or throws.")),
                 io.Combo.Input("token_aug",
                     display_name="Aug Tokens (engine)",
                     options=list(TOKEN_AUG_SIZES), default="0", optional=True,
@@ -290,7 +318,9 @@ class H3SLAAttention(io.ComfyNode):
                         "best individual stragglers exactly. comfy_kitchen "
                         "engine only, and ignored with a one-time log warning "
                         "on comfy-kitchen wheels whose sol_attn predates the "
-                        "No effect on the triton engine.")),
+                        "No effect on the triton engine. The spark engine "
+                        "cannot combine its key grouping with token routing, "
+                        "so it is ignored there (one-time log warning).")),
                 io.Float.Input("ref_bias",
                     display_name="Ref Bias (engine)",
                     default=0.0, min=0.0, max=3.0, step=0.05, optional=True,
@@ -318,7 +348,10 @@ class H3SLAAttention(io.ComfyNode):
                         "nothing to bias, and prefix/audio sinks are never "
                         "biased). Needs a recent comfy-kitchen whose sol_attn "
                         "accepts key_bias. comfy_kitchen engine only; no "
-                        "effect on the triton engine.")),
+                        "effect on the triton engine. The spark engine "
+                        "cannot combine its key grouping with a per-key "
+                        "bias, so it is ignored there (one-time log "
+                        "warning).")),
             ],
             outputs=[io.Model.Output()],
         )

@@ -329,7 +329,12 @@ def _attn_fwd(
         new_m = tl.maximum(m_i, t_max)
         alpha = tl.math.exp2(m_i - new_m)
         beta = tl.math.exp2(t_max - new_m)
-        o_s = o_s * alpha[:, None] + t_num[None, :] * beta
+        # t_num is (D,); beta is (BLOCK_M,) -- one rescale per query block,
+        # so the merge is (BLOCK_M, D). (The earlier form t_num[None, :] *
+        # beta only broadcast when BLOCK_M == D, i.e. 128 tiles; at the
+        # default 32/64 tiles it was a compile error that took the whole
+        # run to the dense fallback.)
+        o_s = o_s * alpha[:, None] + t_num[None, :] * beta[:, None]
         l_i = l_i * alpha + t_den * beta
         m_i = new_m
 

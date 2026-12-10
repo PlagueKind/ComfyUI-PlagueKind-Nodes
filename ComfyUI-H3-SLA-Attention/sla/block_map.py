@@ -106,6 +106,18 @@ _STICKY_BONUS_FRAC = 0.05
 # small constant.
 _STICKY_HISTORY_WIDTH = 8
 
+# Cap on the per-chunk selection working set, in bytes. The monolithic
+# (NQ x NK x H) fp32 pooled-score matrix is O((S/BLK)^2) -- ~300 MB at
+# 2MP/24s on the default 32-block, ~5 GB at 150k tokens, and (with the tail
+# temporaries alive alongside it, ~1.2 GB at 2MP/24s) the long-video OOM
+# that the native in-kernel, query-chunked router never pays. Chunking the
+# query side caps the working set here: the LUT (O(NQ x topk)) and the tail
+# triple (O(NQ x D)) are preallocated once and small. A single chunk runs the
+# exact monolithic math (the full-range slice is a view of the same shape),
+# so every sequence that fit before is bit-identical; only sequences too
+# large to fit take the multi-chunk path.
+_SCORE_CHUNK_BYTES = 256 * 1024 * 1024
+
 
 def get_protected_block_ranges(protect_upto, protect_ranges, BLKK, NK):
     """Return merged half-open key-block ranges that must always be selected.
@@ -184,7 +196,7 @@ def get_block_map(q, k, topk_ratio, BLKQ=128, BLKK=128, protect_upto=0,
                   prev_lut=None, protect_ranges=None, return_history=False,
                   stabilize_query_from=0, reference_ranges=None,
                   reference_sparsity=None, v=None, qk_scale=None,
-                  tail_correction=False):
+                  tail_correction=False, _score_chunk_bytes=_SCORE_CHUNK_BYTES):
     """Return ``(lut, topk)``: the key blocks each query block should attend to.
 
     ``q``/``k`` are ``(B, L, H, D)`` contiguous. ``lut`` comes back as
@@ -229,6 +241,20 @@ def get_block_map(q, k, topk_ratio, BLKQ=128, BLKK=128, protect_upto=0,
     the attention kernel itself. Returns ``None`` in place of the tail tensors
     when there is nothing left over to pool (``topk`` already covers every key
     block), which happens at low sparsity or very short sequences.
+
+    ``_score_chunk_bytes`` caps the per-query-chunk working set of the
+    selection matmul (test knob; production uses ``_SCORE_CHUNK_BYTES``).
+    Every step after the pooled means is query-ROW-independent -- the sticky
+    nudge, the reference-quota topk, the protected pinning, the main top-k and
+    the tail softmax each act on one query block's score row at a time -- so
+    the score matrix is computed in query chunks of as many rows as fit under
+    the cap, writing into the preallocated LUT / tail / history buffers. A
+    single chunk is literally the old monolithic math (a full-range slice is a
+    view of the same shape feeding the same batched GEMM and topk), so every
+    sequence that fit before is bit-identical; only sequences too large to fit
+    take the multi-chunk path -- which is precisely the regime that used to
+    OOM (~5 GB monolithic fp32 score matrix at 150k tokens / block 32,
+    ~1.2 GB with the tail temporaries at 2MP/24s).
     """
     pooled_q = mean_pool(q, BLKQ)
     # Smooth-k (SageAttention's trick), folded in rather than materialised.
@@ -241,24 +267,23 @@ def get_block_map(q, k, topk_ratio, BLKQ=128, BLKK=128, protect_upto=0,
         assert num_q_heads % num_kv_heads == 0
         pooled_k = pooled_k.repeat_interleave(num_q_heads // num_kv_heads, dim=1)
 
-    pooled_score = pooled_q @ pooled_k.transpose(-1, -2)      # (B, H, NQ, NK)
+    B, H, NQ, D = pooled_q.shape
+    NK = pooled_k.shape[2]
 
-    NQ = pooled_score.shape[-2]
     sticky_q_start = min(
         NQ,
         (max(0, int(stabilize_query_from)) + BLKQ - 1) // BLKQ,
     )
-    sticky_score = pooled_score[..., sticky_q_start:, :]
-    if (
+    # The sticky nudge is only valid when the retained history lines up with
+    # this call's shape exactly -- the same condition the monolithic path
+    # checked (prev_lut's first three dims vs the sticky-score row count),
+    # evaluated once here, outside the chunk loop.
+    sticky_ok = (
         prev_lut is not None
-        and prev_lut.shape[:3] == sticky_score.shape[:3]
-        and prev_lut.shape[-1] <= pooled_score.shape[-1]
-    ):
-        row_scale = sticky_score.detach().abs().amax(dim=-1, keepdim=True).clamp(min=1e-6)
-        bonus = (row_scale * _STICKY_BONUS_FRAC).expand(*prev_lut.shape)
-        sticky_score.scatter_add_(-1, prev_lut.long(), bonus)
+        and prev_lut.shape[:3] == (B, H, NQ - sticky_q_start)
+        and prev_lut.shape[-1] <= NK
+    )
 
-    NK = pooled_score.shape[-1]
     # FIX vs upstream: keep at least one key block.
     topk = max(1, min(NK, int(topk_ratio * NK)))
 
@@ -266,7 +291,11 @@ def get_block_map(q, k, topk_ratio, BLKQ=128, BLKK=128, protect_upto=0,
         protect_upto, protect_ranges, BLKK, NK
     )
     n_pinned = sum(last - first for first, last in protected_blocks)
-    n_reference_quota = 0
+    # The reference quota's per-range keep COUNT is pure arithmetic; only the
+    # +inf marking is per-query-row work. Resolve the ranges here and let the
+    # chunk loop do the scoring: a per-row topk over the (..., first:last)
+    # slice is exactly what the monolithic path computed, row for row.
+    reference_keeps = []
     if reference_sparsity is not None:
         reference_sparsity = float(reference_sparsity)
         reference_blocks = get_reference_quota_block_ranges(
@@ -274,74 +303,133 @@ def get_block_map(q, k, topk_ratio, BLKQ=128, BLKK=128, protect_upto=0,
         )
         for first, last in reference_blocks:
             block_count = last - first
-            keep = get_reference_quota_keep_count(
-                block_count, reference_sparsity
-            )
-            if keep <= 0:
-                continue
-            selected_reference = torch.topk(
-                pooled_score[..., first:last], keep, dim=-1, sorted=False
-            ).indices + first
-            pooled_score.scatter_(-1, selected_reference, float("inf"))
-            n_reference_quota += keep
+            keep = get_reference_quota_keep_count(block_count, reference_sparsity)
+            if keep > 0:
+                reference_keeps.append((first, last, keep))
+        n_reference_quota = sum(keep for _, _, keep in reference_keeps)
+    else:
+        n_reference_quota = 0
 
     # Ranking protected blocks above everything else is what pins them;
     # widening topk by the same amount stops them evicting the blocks that the
     # ordinary top-k selection would otherwise keep.
-    for first, last in protected_blocks:
-        pooled_score[..., first:last] = float("inf")
     if n_pinned > 0 or n_reference_quota > 0:
         topk = min(NK, topk + n_pinned + n_reference_quota)
 
-    selected = torch.topk(pooled_score, topk, dim=-1, sorted=False)
-    lut = selected.indices
-    lut_i32 = lut.to(torch.int32).contiguous()
-
-    tail = None
-    if tail_correction and v is not None and topk < NK:
-        # Every position NOT in lut, scored the same way lut's own ranking
-        # was: pooled_score has pinned/reference-quota entries already set to
-        # +inf above, but those are always inside lut (they rank first), so
-        # they're never read here -- only genuinely unselected columns are.
+    do_tail = tail_correction and v is not None and topk < NK
+    if do_tail:
         if qk_scale is None:
             qk_scale = q.shape[-1] ** -0.5
         pooled_v = mean_pool(v, BLKK)
-        selected_mask = torch.zeros_like(pooled_score, dtype=torch.bool)
-        selected_mask.scatter_(-1, lut, True)
-        # Same base-2 convention as the kernel's own qk (see _LOG2E above),
-        # so the merge downstream is combining like units, not natural-log
-        # scores against base-2 ones.
-        tail_score = pooled_score.masked_fill(selected_mask, float("-inf"))
-        tail_score = tail_score * (qk_scale * _LOG2E)
-        tail_max = tail_score.amax(dim=-1, keepdim=True)          # (B,H,NQ,1)
-        tail_p = torch.exp2(tail_score - tail_max)
-        tail_num = tail_p @ pooled_v                              # (B,H,NQ,D)
-        tail_den = tail_p.sum(dim=-1, keepdim=True)                # (B,H,NQ,1)
-        tail = (
-            tail_max.squeeze(-1).contiguous(),
-            tail_num.contiguous(),
-            tail_den.squeeze(-1).contiguous(),
+
+    device = q.device
+    # Preallocate the row-major outputs once; the chunk loop fills slices.
+    # (The monolithic path returned the topk's fresh int32 lut and computed
+    # tail tensors of exactly these shapes -- same values, written per chunk.)
+    lut = torch.empty((B, H, NQ, topk), device=device, dtype=torch.int32)
+    tail_max = tail_den = tail_num = None
+    if do_tail:
+        tail_max = torch.empty((B, H, NQ), device=device, dtype=torch.float32)
+        tail_num = torch.empty((B, H, NQ, D), device=device, dtype=torch.float32)
+        tail_den = torch.empty((B, H, NQ), device=device, dtype=torch.float32)
+    history = None
+    if return_history and NQ > sticky_q_start:
+        history_width = min(_STICKY_HISTORY_WIDTH, topk)
+        history = torch.empty(
+            (B, H, NQ - sticky_q_start, history_width),
+            device=device, dtype=torch.int32,
         )
 
+    # Chunk size: cap the per-chunk working set at _score_chunk_bytes. The
+    # fp32 score matrix is 4 B/element; with the tail on, the selected mask
+    # (1 B), tail_score (4 B) and tail_p (4 B) are all alive alongside it, so
+    # 13 B/element. One chunk = the exact old monolithic math; only sequences
+    # larger than the cap ever take multiple chunks -- which is precisely the
+    # regime that used to OOM.
+    bytes_per = 13 if do_tail else 4
+    chunk = _score_chunk_bytes // max(1, NK * H * bytes_per)
+    chunk = max(1, min(NQ, int(chunk)))
+
+    for r0 in range(0, NQ, chunk):
+        r1 = min(NQ, r0 + chunk)
+        C = r1 - r0
+        scores = pooled_q[:, :, r0:r1] @ pooled_k.transpose(-1, -2)   # (B,H,C,NK)
+
+        if sticky_ok:
+            # The bonus touches exactly this chunk's sticky rows, at their
+            # offset into the retained history -- the same scatter the
+            # monolithic path did over the full sticky slice.
+            s0 = max(r0, sticky_q_start)
+            if r1 > s0:
+                rows = scores[:, :, s0 - r0:]
+                row_scale = rows.detach().abs().amax(dim=-1, keepdim=True).clamp(min=1e-6)
+                bonus = (row_scale * _STICKY_BONUS_FRAC).expand(B, H, r1 - s0, prev_lut.shape[-1])
+                rows.scatter_add_(
+                    -1,
+                    prev_lut[:, :, s0 - sticky_q_start:r1 - sticky_q_start, :].long(),
+                    bonus,
+                )
+
+        for first, last, keep in reference_keeps:
+            selected_reference = torch.topk(
+                scores[:, :, :, first:last], keep, dim=-1, sorted=False
+            ).indices + first
+            scores.scatter_(-1, selected_reference, float("inf"))
+
+        for first, last in protected_blocks:
+            scores[:, :, :, first:last] = float("inf")
+
+        selected = torch.topk(scores, topk, dim=-1, sorted=False)
+        lut[:, :, r0:r1] = selected.indices.to(torch.int32)
+
+        if do_tail:
+            # Every position NOT in lut, scored the same way lut's own ranking
+            # was: scores has pinned/reference-quota entries already set to
+            # +inf above, but those are always inside lut (they rank first),
+            # so they are never read here -- only genuinely unselected columns.
+            # Same base-2 convention as the kernel's own qk (see _LOG2E
+            # above), so the merge downstream is combining like units, not
+            # natural-log scores against base-2 ones.
+            selected_mask = torch.zeros(
+                (B, H, C, NK), device=device, dtype=torch.bool
+            )
+            selected_mask.scatter_(-1, selected.indices, True)
+            tail_score = scores.masked_fill(selected_mask, float("-inf"))
+            tail_score = tail_score * (qk_scale * _LOG2E)
+            t_max = tail_score.amax(dim=-1, keepdim=True)          # (B,H,C,1)
+            tail_p = torch.exp2(tail_score - t_max)
+            tail_max[:, :, r0:r1] = t_max.squeeze(-1)
+            tail_num[:, :, r0:r1] = tail_p @ pooled_v              # (B,H,C,D)
+            tail_den[:, :, r0:r1] = tail_p.sum(dim=-1, keepdim=True).squeeze(-1)
+
+        if history is not None:
+            s0 = max(r0, sticky_q_start)
+            if r1 > s0:
+                # Bound what stabilize_motion carries into the next step to
+                # the entries nearest the cutoff -- the only ones that can
+                # plausibly flip. Strong selections do not need a sticky
+                # bonus, so dropping them from the retained history costs
+                # nothing but the VRAM they were sitting on.
+                h_width = history.shape[-1]
+                lut_s = selected.indices[:, :, s0 - r0:].to(torch.int32)
+                if h_width == topk:
+                    history[:, :, s0 - sticky_q_start:r1 - sticky_q_start] = lut_s
+                else:
+                    vals_s = selected.values[:, :, s0 - r0:]
+                    boundary_pos = torch.topk(
+                        vals_s, h_width, dim=-1, largest=False, sorted=False
+                    ).indices
+                    history[:, :, s0 - sticky_q_start:r1 - sticky_q_start] = torch.gather(
+                        lut_s, -1, boundary_pos
+                    )
+
+    tail = (
+        (tail_max.contiguous(), tail_num.contiguous(), tail_den.contiguous())
+        if do_tail else None
+    )
     if not return_history:
-        return (lut_i32, topk, tail) if tail_correction else (lut_i32, topk)
+        return (lut, topk, tail) if tail_correction else (lut, topk)
 
-    # Bound what stabilize_motion carries into the next step to the
-    # entries nearest the cutoff -- the only ones that can plausibly flip.
-    # Strong selections do not need a sticky bonus, so dropping them from
-    # the retained history costs nothing but the VRAM they were sitting on.
-    history_indices = lut[..., sticky_q_start:, :]
-    history_values = selected.values[..., sticky_q_start:, :]
-    history_width = min(_STICKY_HISTORY_WIDTH, topk)
-    if history_width == topk:
-        history = history_indices
-    else:
-        boundary_pos = torch.topk(
-            history_values, history_width, dim=-1, largest=False, sorted=False
-        ).indices
-        history = torch.gather(history_indices, -1, boundary_pos)
-
-    history = history.to(torch.int32).contiguous()
     if tail_correction:
-        return lut_i32, topk, history, tail
-    return lut_i32, topk, history
+        return lut, topk, history, tail
+    return lut, topk, history
