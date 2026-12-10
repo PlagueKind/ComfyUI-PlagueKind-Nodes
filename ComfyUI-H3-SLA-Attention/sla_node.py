@@ -17,7 +17,7 @@ log = logging.getLogger("H3Utils")
 BLOCK_SIZES = ("32", "64", "128")
 # sol_attn's token_aug argument takes 0 or a multiple of 64 up to 256.
 TOKEN_AUG_SIZES = ("0", "64", "128", "256")
-REFERENCE_PROTECTION_MODES = ("Heavy Enforcement", "Light", "Off")
+REFERENCE_PROTECTION_MODES = ("Heavy Enforcement", "Light", "Off", "Full Prefix")
 # Mirrors an existing, widely-used sage-attention kernel dropdown's mode
 # list exactly (see sla/patch.py for the per-mode kernel + pv_accum_dtype
 # each one calls),
@@ -197,15 +197,25 @@ class H3SLAAttention(io.ComfyNode):
                         "Protect Image/Video Reference. Heavy Enforcement "
                         "guarantees every Qwen vision-token, "
                         "conditioning/image-reference, and video-reference "
-                        "block, matching the broad legacy prefix protection -- "
-                        "this is a reinforcement of those blocks, not a "
+                        "block -- a reinforcement of those blocks, not a "
                         "protection tuned for reference quality, and is most "
                         "likely unusable with max ref size mode. Light uses "
                         "fixed 0.85 reference sparsity and guarantees the "
-                        "best-scoring 15% of each visual-reference range. Off "
-                        "adds no special quota; references still participate "
-                        "in ordinary top-k. Default Off preserves the precise "
-                        "audio patch's fastest behaviour.")),
+                        "best-scoring 15% of each visual-reference range. "
+                        "Off (the default, the classic v1.6.10 behaviour) "
+                        "protects only language + audio and lets the "
+                        "references run in ordinary top-k -- the asked "
+                        "sparsity ratio is actually reached. Full Prefix "
+                        "additionally pins EVERY row before the first video "
+                        "segment exactly (text + refs + audio): the "
+                        "quality-maximal choice, but the asked ratio then "
+                        "only applies to the video region, so with many "
+                        "refs an asked 80% lands lower -- the run summary's "
+                        "'pinned' count shows the leading region's cost. "
+                        "Quality note: reference attention is what anchors "
+                        "reference identity; if identity slips at high "
+                        "sparsity, raise the tier. Default Off preserves the "
+                        "fastest behaviour.")),
                 io.Boolean.Input("tail_correction", default=False,
                     label_on="on (experimental)", label_off="off",
                     optional=True,

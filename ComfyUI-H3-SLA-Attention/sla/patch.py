@@ -815,6 +815,56 @@ def _comfy_cast_weight(weight, device):
         return weight
 
 
+class _StepData:
+    """Per-step SLA state, published as one stable object.
+
+    The model compiler (torch.compile plus the Comfy allocator "malloc
+    graph", Comfy-Org/ComfyUI #16148) captures the diffusion model's
+    forward. ``transformer_options`` is a shared dict that flows into
+    that captured region: the model itself fills it (layout, sigmas,
+    uuids) and the core's native sparse node only ever reads stable keys
+    from it. Publishing SLA's per-step values as new keys with fresh
+    values in that dict once per step made the captured region re-validate
+    against a dict whose contents changed on every replay -- what the
+    compiler diagnostic reports as graph breaks / rogues (measured 12/8
+    on a 104k-token run for this node vs 0/0 for the native node, whose
+    iterations were ~8 s/it faster). So the per-step data now lives here:
+    the wrapper writes one small object per step (``spatch.step_data``),
+    the block/model paths read it as a stable attribute, and this node
+    never writes the shared dict.
+    """
+
+    __slots__ = ("dense", "prefix", "protected_ranges", "reference_ranges",
+                 "stabilize_query_from")
+
+    def __init__(self, dense=False, prefix=0, protected_ranges=(),
+                 reference_ranges=(), stabilize_query_from=0):
+        self.dense = bool(dense)
+        self.prefix = int(prefix)
+        self.protected_ranges = tuple(protected_ranges)
+        self.reference_ranges = tuple(reference_ranges)
+        self.stabilize_query_from = int(stabilize_query_from)
+
+
+def _sla_step_data(spatch, to):
+    """This step's SLA data: the stable object the wrapper publishes.
+
+    The legacy fallback reads the old ``transformer_options`` keys, only
+    when no step object exists (direct callers that bypass the wrapper,
+    e.g. unit tests) -- read-only, never written.
+    """
+    sd = getattr(spatch, "step_data", None)
+    if sd is not None:
+        return sd
+    return _StepData(
+        dense=bool(to.get("_h3sla_dense", False)),
+        prefix=int(to.get("_h3sla_prefix", 0) or 0),
+        protected_ranges=to.get("_h3sla_protected_ranges") or (),
+        reference_ranges=to.get("_h3sla_reference_ranges") or (),
+        stabilize_query_from=int(to.get("_h3sla_stabilize_query_from", 0) or 0),
+    )
+
+
 class _SLAPatch:
     """The streaming path's per-model configuration + shared run state.
 
@@ -823,11 +873,16 @@ class _SLAPatch:
     pooled statistics and row plans) -- the block patch, the override and
     the wrapper must all agree, and sharing the dict is what makes their
     dense/sparse boundaries coincide by construction.
+
+    ``step_data`` (see ``_StepData``) is the one per-step value this
+    object carries: the wrapper publishes a fresh instance once per step
+    instead of writing new keys into the shared ``transformer_options``
+    dict, keeping the compiler's captured region stable across replays.
     """
 
     def __init__(self, state, engine, sparsity_ratio, min_seq_len,
                  protect_audio, reference_sparsity, tail_correction,
-                 token_aug, ref_bias, stabilize_motion):
+                 token_aug, ref_bias, stabilize_motion, full_prefix=False):
         self.state = state
         self.engine = engine
         self.sparsity_ratio = sparsity_ratio
@@ -838,6 +893,16 @@ class _SLAPatch:
         self.token_aug = token_aug
         self.ref_bias = ref_bias
         self.stabilize_motion = stabilize_motion
+        # "Full Prefix" tier (the v1.7.0+ quality behavior that used to be
+        # implicit in Off): pin EVERY row before the first video segment
+        # (text + refs + audio) exactly. Default False restores the v1.6.10
+        # Off/Light/Heavy semantics -- protect_audio's language + audio
+        # spans (+ the reference quota tier) are the only pinned rows, the
+        # leading region is NOT, so references run sparse and the asked
+        # sparsity ratio is reachable (a 12-ref layout pinned ~494 of 1628
+        # blocks under the old default, clamping an asked 80% to ~50%).
+        self.full_prefix = bool(full_prefix)
+        self.step_data = None
         self._warned = set()
 
     def warn_once(self, key, message):
@@ -859,7 +924,7 @@ def _sla_stream_eligible(spatch, to, h, head_dim):
     (exotic; the pipeline is B=1) declines here and the model-level
     override takes the call on the full q/k/v path, exactly as pre-port.
     """
-    if to.get("_h3sla_dense", False):
+    if _sla_step_data(spatch, to).dense:
         return "dense step"
     if 1.0 - spatch.sparsity_ratio >= 1.0:
         return "sparsity 0.0 (dense by definition)"
@@ -963,23 +1028,41 @@ def _sla_light_reference_blocks(spatch, attn, h, reference_ranges, device,
 
 def _sla_protected_spans(spatch, to, n, attn, h):
     """The protected token spans in original order -- the model-level path's
-    protected block SET, in token units: the exact prefix, protect_audio's
-    language/audio spans, and the reference protection (Heavy folded in
-    exactly; Light ranked per call; Off contributes nothing). Content-
-    independent except for the Light tier (its ranking depends on this
-    call's content and is never plan-cached, the model-level path's
-    ``cacheable`` rule made explicit)."""
+    protected block SET, in token units: protect_audio's language/audio
+    spans, the reference protection (Heavy folded in exactly; Light ranked
+    per call; Off contributes nothing), and -- under the ``full_prefix``
+    tier only -- the exact leading prefix up to the first video segment.
+    Content-independent except for the Light tier (its ranking depends on
+    this call's content and is never plan-cached, the model-level path's
+    ``cacheable`` rule made explicit).
+
+    Tier semantics (v1.7.3, restored from the v1.6.10 behavior this
+    pack's user base was trained on): Off/Light/Heavy protect language +
+    audio and the reference tier, and leave the leading region (text +
+    refs + audio under the video start) in the SPARSE region -- references
+    participate in topk selection and the asked sparsity ratio is
+    reachable. The v1.7.0+ "pin everything before the video" quality
+    behavior is now the explicit ``full_prefix`` tier: it pins the whole
+    leading region (refs included), so the asked ratio only applies to
+    the video region (visible in the run summary's ``pinned`` count).
+    """
+    sd = _sla_step_data(spatch, to)
     spans = []
-    prefix = int(to.get("_h3sla_prefix", 0) or 0)
-    if 0 < prefix <= n:
+    prefix = sd.prefix if (spatch.full_prefix and 0 < sd.prefix <= n) else 0
+    if prefix:
         # prefix == n (the whole sequence is the exact prefix -- a
         # short-of-video layout) protects everything: the model-level
         # path's "everything pinned" case, kept exact here as well.
         spans.append((0, min(prefix, n)))
     if spatch.protect_audio:
-        spans.extend((a, b) for a, b in (to.get("_h3sla_protected_ranges") or ()))
+        spans.extend((a, b) for a, b in sd.protected_ranges)
+    if not spans and spatch.protect_audio and 0 < sd.prefix <= n:
+        # Legacy payload (the wrapper emitted no spans): v1.6.10 pinned the
+        # leading region as the only protection available (its read was
+        # gated on protect_audio, matched here).
+        spans.append((0, min(sd.prefix, n)))
     if spatch.reference_sparsity is not None:
-        ref_ranges = to.get("_h3sla_reference_ranges") or ()
+        ref_ranges = sd.reference_ranges
         if ref_ranges:
             if spatch.reference_sparsity <= 0.0:
                 # Heavy Enforcement: every block in the ranges qualifies for
@@ -987,15 +1070,17 @@ def _sla_protected_spans(spatch, to, n, attn, h):
                 spans.extend((int(a), int(b)) for a, b in ref_ranges)
             else:
                 # The quota subtracts what is already guaranteed (the model-
-                # level tier's exact rule): the prefix covers the everyday
-                # leading reference region, so Light ranks -- and pays the
-                # per-call projection for -- only references that extend
-                # past the protected set.
+                # level tier's exact rule): under full_prefix the prefix
+                # covers the everyday leading reference region, so Light
+                # ranks -- and pays the per-call projection for -- only
+                # references that extend past the protected set. Without
+                # the prefix (the v1.6.10 Off/Light/Heavy tiers) the ref
+                # ranges are uncovered by the protected set and rank fully.
                 spans.extend(_sla_light_reference_blocks(
                     spatch, attn, h, ref_ranges, h.device,
                     prefix=prefix,
                     protected_ranges=(
-                        to.get("_h3sla_protected_ranges")
+                        sd.protected_ranges
                         if spatch.protect_audio else ())))
     return _sla_merge_spans(spans)
 
@@ -1157,12 +1242,11 @@ def h3_sla_sparse_attention(attn, h, rope_freqs, to, spatch, block_index):
     call must run dense instead; the caller's dense hand-off then reaches
     the model-level override, whose gate agreed by construction.
 
-    ``transformer_options`` carries the wrapper's per-step data -- the
-    protected spans (``_h3sla_protected_ranges``), the prefix
-    (``_h3sla_prefix``), the reference ranges (``_h3sla_reference_ranges``)
-    and the dense-step flag (``_h3sla_dense``) -- the same dict the
-    model-level override reads, which is how the two paths stay in
-    agreement about who runs sparse.
+    The wrapper's per-step data arrives as ``spatch.step_data`` (see
+    ``_StepData``) -- the protected spans, the prefix, the reference
+    ranges and the dense-step flag, published once per step as one stable
+    object -- the same value the model-level override reads, which is how
+    the two paths stay in agreement about who runs sparse.
 
     The ENTIRE attempt -- protected-span construction (the Light tier's
     content-dependent ranking included), the row plan, the kernel call,
@@ -1317,25 +1401,23 @@ def make_h3_sla_block_patch(block, block_index, spatch):
     streaming path when eligible; otherwise it runs exactly as the model
     would (the model-level override's dense gate then finishes the job, on
     the dense_backend pin). A mid-call decline (the gate passed at block
-    entry but not at the attention call -- a dtype edge in practice) falls
-    back the same way, with the original block call as the last resort."""
+    entry but not at the attention call -- a dtype edge in practice) or a
+    failed sparse attempt hands the call to the block's OWN attention
+    function -- the unpatched behaviour, which reaches the model-level
+    override's gate the same way."""
     attn = block.attn
-    original_block = None
 
     def attention(h, rope_freqs=None, transformer_options={}):
         out = h3_sla_sparse_attention(attn, h, rope_freqs, transformer_options,
                                       spatch, block_index)
         if out is not None:
             return out
-        # Dense hand-off: run this block through its OWN attention (which
-        # reaches the model-level override's dense gate), not through the
-        # streaming path again.
-        return _h3_sla_block_dense(original_block, h, rope_freqs,
-                                   transformer_options)
+        # Dense hand-off: the block's own attention function (its q/k/v
+        # projection, norm, rope and the override's gate), not the streaming
+        # path again.
+        return _h3_sla_block_dense(attn, h, rope_freqs, transformer_options)
 
     def block_patch(args, extra):
-        nonlocal original_block
-        original_block = extra["original_block"]
         to = args.get("transformer_options") or {}
         reason = _sla_stream_eligible(spatch, to, args["img"], attn.head_dim)
         if reason is None:
@@ -1350,36 +1432,24 @@ def make_h3_sla_block_patch(block, block_index, spatch):
     return block_patch
 
 
-def _h3_sla_block_dense(original_block, h, rope_freqs, transformer_options):
-    """The mid-call dense hand-off: re-enter the ORIGINAL block (its normal
-    attention function, which resolves to the model-level override and its
-    dense_backend-pinned dense path) with this block's inputs. If the
-    original block handle is not available (should not happen: the block
-    patch receives it in every call), the hand-off degrades to the block's
-    current attention function directly."""
-    if original_block is not None:
-        # The original block function's args for H3 double blocks: the
-        # block's own signature, re-entered with the same inputs this call
-        # received (img = the block input h, rope_freqs, transformer_options
-        # as the block itself sees them).
-        try:
-            return original_block({
-                "img": h,
-                "rope_freqs": rope_freqs,
-                "transformer_options": transformer_options,
-            })
-        except Exception:                     # noqa: BLE001
-            pass
-    raise RuntimeError(
-        "[H3Utils] SLA: dense hand-off unavailable (original block handle "
-        "missing); this is a pack-internal error, not a kernel failure.")
+def _h3_sla_block_dense(attn_fn, h, rope_freqs, transformer_options):
+    """The mid-call dense hand-off: run the block's own attention function
+    (its normal q/k/v projection, norm, rope and the model-level
+    override's gate), so a failed sparse attempt degrades exactly to what
+    the unpatched block would have run -- never a hard error. (Re-entering
+    the whole original block instead is not possible from here: the block's
+    wrapper also needs the t_emb/mod_segments this call site does not
+    carry, and a missing-arg KeyError there used to surface as a
+    misleading "handle missing" failure.)"""
+    return attn_fn(h, rope_freqs=rope_freqs,
+                   transformer_options=transformer_options)
 
 
 def _make_override(state, sparsity_ratio, blkq, blkk, min_seq_len,
                    protect_audio=True, dense_fn=None, stabilize_motion=False,
                    reference_sparsity=None, tail_correction=False,
                    use_int8_qk=False, use_int8_pv=False, engine="triton",
-                   token_aug=0, ref_bias=0.0):
+                   token_aug=0, ref_bias=0.0, spatch=None):
     """``dense_fn``, when not None, is a specific backend (e.g. always
     ``attention_pytorch``) that every dense fall-through uses instead of
     ``func``. Without it, ``func`` is whatever ``optimized_attention``
@@ -1437,6 +1507,7 @@ def _make_override(state, sparsity_ratio, blkq, blkk, min_seq_len,
             state["backend"] = getattr(func, "__name__", repr(func))
 
         to = kwargs.get("transformer_options") or {}
+        sd = _sla_step_data(spatch, to)
 
         # Anything that is not the packed H3 self-attention goes straight
         # through. The min_seq_len guard is what keeps the 2-block token refiner
@@ -1449,7 +1520,7 @@ def _make_override(state, sparsity_ratio, blkq, blkk, min_seq_len,
             or q.shape[-1] != _H3_HEAD_DIM
             or q.dtype not in _OK_DTYPES
             or q.shape[2] < min_seq_len
-            or to.get("_h3sla_dense", False)
+            or sd.dense
         ):
             return dense()
 
@@ -1476,18 +1547,23 @@ def _make_override(state, sparsity_ratio, blkq, blkk, min_seq_len,
             # Audio/language protection is deliberately all-or-nothing: testing
             # found partial audio quotas unstable for negligible speed benefit.
             # Visual references retain their independent sparse quota.
+            # Tier semantics (v1.7.3): Off/Light/Heavy restore v1.6.10 --
+            # language + audio (+ the reference tier) are the only protected
+            # rows, the leading region stays in the sparse region and the
+            # asked sparsity ratio is reachable. "Full Prefix" (the v1.7.0+
+            # quality behavior that used to be implicit in Off) additionally
+            # pins everything before the first video segment (refs included).
             protected_ranges = None
             prefix = 0
+            full_prefix = spatch is not None and spatch.full_prefix
             if protect_audio:
-                protected_ranges = to.get("_h3sla_protected_ranges")
-                if protected_ranges is None:
-                    prefix = int(to.get("_h3sla_prefix", 0) or 0)
+                protected_ranges = list(sd.protected_ranges) or None
+                if protected_ranges is None or full_prefix:
+                    prefix = int(sd.prefix) or 0
             if prefix >= S:
                 prefix = 0
-            stabilize_query_from = int(
-                to.get("_h3sla_stabilize_query_from", 0) or 0
-            )
-            reference_ranges = to.get("_h3sla_reference_ranges")
+            stabilize_query_from = sd.stabilize_query_from
+            reference_ranges = list(sd.reference_ranges) or None
 
             call_idx = state["call_idx"]
             state["call_idx"] = call_idx + 1
@@ -1678,7 +1754,29 @@ REFERENCE_LIGHT_SPARSITY = 0.85
 
 
 def _resolve_reference_sparsity(reference_protection):
-    """Resolve Heavy Enforcement/Light/Off; old True/Manual values migrate for compatibility."""
+    """Resolve the reference-protection tier; old True/Manual values
+    migrate for compatibility.
+
+    v1.7.3 tiers (the named tiers restored to their v1.6.10 semantics):
+
+    - ``heavy enforcement`` (old ``true``): every reference block exact,
+      on top of language + audio.
+    - ``light`` (old ``manual``): the best ``REFERENCE_LIGHT_SPARSITY``
+      fraction (15%) of each reference range, on top of language + audio.
+    - ``off`` (and the v1.7.2 ``sparse refs`` / ``text+audio`` alias):
+      language + audio only. The leading region (text + refs + audio under
+      the video start) stays in the SPARSE region, so the asked sparsity
+      ratio is reachable -- exactly v1.6.10's behavior for all three tiers.
+    - ``full prefix``: the v1.7.0+ quality behavior (implicit in "Off"
+      through v1.7.2) -- every row before the first video segment pinned
+      exactly, refs included; the asked ratio then only applies to the
+      video region.
+
+    The quota is what the reference tier contributes: 0.0 = every block
+    exact, 0.85 = the best 15%, ``None`` = the tier contributes nothing
+    (``off``; under ``full prefix`` the refs are already covered by the
+    prefix, and the kernel's quota subtraction handles any remainder).
+    """
     if reference_protection is True:
         mode = "true"
     elif reference_protection is False or reference_protection is None:
@@ -1689,6 +1787,10 @@ def _resolve_reference_sparsity(reference_protection):
         return "heavy enforcement", 0.0
     if mode in ("light", "manual"):
         return "light", REFERENCE_LIGHT_SPARSITY
+    if mode in ("full prefix", "pin prefix"):
+        return "full_prefix", None
+    # "off" and the v1.7.2 "sparse refs" alias: language + audio only,
+    # refs run sparse (v1.6.10 semantics).
     return "off", None
 
 
@@ -1806,7 +1908,7 @@ def _set_fp16_accum(enabled):
 
 def _make_wrapper(state, sparsity_ratio, blkq, blkk, dense_last_steps,
                   dense_steps=frozenset(), disable_fp16_accum=False,
-                  reference_quota_enabled=False):
+                  reference_quota_enabled=False, spatch=None):
     """DIFFUSION_MODEL wrapper: per-step state, and the end-of-run summary.
 
     Registered once and then reused -- ComfyUI caches node outputs, so this
@@ -1876,16 +1978,29 @@ def _make_wrapper(state, sparsity_ratio, blkq, blkk, dense_last_steps,
                 reference_ranges.append((int(start), int(stop)))
             elif kind == "video" and prefix == 0:
                 prefix = int(start)
-        to["_h3sla_prefix"] = prefix
-        to["_h3sla_protected_ranges"] = tuple(protected_ranges)
-        to["_h3sla_reference_ranges"] = tuple(reference_ranges)
-        to["_h3sla_stabilize_query_from"] = prefix
-
-        step0 = state["step"] - 1  # 0-based, for dense_steps membership
-        to["_h3sla_dense"] = bool(
+        # The per-step state is published as ONE stable object on the
+        # patch (``_StepData``), not as new keys in the shared
+        # ``transformer_options`` dict: that dict flows into the model
+        # compiler's captured region (torch.compile + the aimdo malloc
+        # graph, Comfy-Org/ComfyUI #16148), and writing fresh keys into it
+        # once per step is what the compiler reports as graph breaks /
+        # rogues (measured 12/8 on a 104k-token run for this node vs 0/0
+        # for the core's native node, which only reads stable keys). One
+        # attribute write per step; the streaming blocks and the model-
+        # level override read it as a stable attribute via
+        # ``_sla_step_data``.
+        dense = bool(
             (dense_last_steps > 0 and state["step"] > n_steps - dense_last_steps)
-            or step0 in dense_steps
+            or (state["step"] - 1) in dense_steps
         )
+        if spatch is not None:
+            spatch.step_data = _StepData(
+                dense=dense,
+                prefix=prefix,
+                protected_ranges=protected_ranges,
+                reference_ranges=reference_ranges,
+                stabilize_query_from=prefix,
+            )
 
         # Forward minimax_payload only when H3 actually supplied one. Nothing
         # stops a user wiring this node to a non-H3 model, and every other
@@ -1976,11 +2091,17 @@ def patch_h3_sla(model, sparsity_ratio=0.90, block_size=64, min_seq_len=8192,
     reference-audio, and target-audio ranges.
 
     ``reference_protection`` controls a separate visual-reference quota:
-    ``Off`` leaves references to global top-k, ``Heavy Enforcement``
-    guarantees all of them (a reinforcement of those blocks, not a quality
-    tuned protection, and most likely unusable with max ref size mode), and
-    ``Light`` guarantees the best 15% of every reference range without
-    displacing ordinary video choices.
+    ``Off`` leaves references to global top-k (only language + audio are
+    protected -- v1.6.10 semantics, the asked sparsity ratio is
+    reachable), ``Heavy Enforcement`` guarantees all of them (a
+    reinforcement of those blocks, not a quality tuned protection, and
+    most likely unusable with max ref size mode), ``Light`` guarantees
+    the best 15% of every reference range without displacing ordinary
+    video choices, and ``Full Prefix`` (the v1.7.0+ quality behavior that
+    was implicit in Off through v1.7.2) pins EVERY row before the first
+    video segment exactly -- text + refs + audio -- so the asked ratio
+    only applies to the video region and the run summary's ``pinned``
+    count shows the leading region's block cost.
 
     ``tail_correction`` adds one pooled term per query block standing in for
     every key block ``topk`` left out, instead of plain top-k's hard zero for
@@ -2104,9 +2225,21 @@ def patch_h3_sla(model, sparsity_ratio=0.90, block_size=64, min_seq_len=8192,
         reference_protection
     )
     protect_audio = _resolve_audio_protection(protect_audio)
+    full_prefix = (reference_mode == "full_prefix")
 
     state = _new_state()
     patched = model.clone()
+
+    # One shared per-model state object for the streaming path, the model-
+    # level override and the per-step wrapper (see ``_SLAPatch``). Created
+    # for every engine -- it is the carrier of ``step_data`` (the per-step
+    # state published instead of writing the shared transformer_options
+    # dict) even when no streaming blocks get installed.
+    spatch = _SLAPatch(
+        state, engine, float(sparsity_ratio), int(min_seq_len),
+        bool(protect_audio), reference_sparsity,
+        bool(tail_correction), int(token_aug), float(ref_bias),
+        bool(stabilize_motion), full_prefix)
 
     to = patched.model_options.get("transformer_options", {}).copy()
     to["optimized_attention_override"] = _make_override(
@@ -2119,7 +2252,8 @@ def patch_h3_sla(model, sparsity_ratio=0.90, block_size=64, min_seq_len=8192,
         use_int8_pv=bool(use_int8_pv),
         engine=engine,
         token_aug=int(token_aug),
-        ref_bias=float(ref_bias))
+        ref_bias=float(ref_bias),
+        spatch=spatch)
     patched.model_options["transformer_options"] = to
 
     patched.add_wrapper_with_key(
@@ -2127,7 +2261,8 @@ def patch_h3_sla(model, sparsity_ratio=0.90, block_size=64, min_seq_len=8192,
         _make_wrapper(state, float(sparsity_ratio), blkq, blkk,
                       int(dense_last_steps), dense_steps=dense_step_set,
                       disable_fp16_accum=bool(disable_fp16_accum),
-                      reference_quota_enabled=reference_sparsity is not None),
+                      reference_quota_enabled=reference_sparsity is not None,
+                      spatch=spatch),
     )
 
     # The streaming (block-level) path for the compiled engines: for an H3
@@ -2152,11 +2287,10 @@ def patch_h3_sla(model, sparsity_ratio=0.90, block_size=64, min_seq_len=8192,
             diffusion_model = model.get_model_object("diffusion_model")
             if isinstance(diffusion_model, MiniMaxH3Model) \
                     and getattr(diffusion_model, "blocks", None):
-                spatch = _SLAPatch(
-                    state, engine, float(sparsity_ratio), int(min_seq_len),
-                    bool(protect_audio), reference_sparsity,
-                    bool(tail_correction), int(token_aug), float(ref_bias),
-                    bool(stabilize_motion))
+                # The ``spatch`` created above (before the override and
+                # wrapper): one object for all three, so the per-step
+                # ``step_data`` the wrapper publishes is the very value the
+                # streaming blocks and the model-level override read.
                 for i, block in enumerate(diffusion_model.blocks):
                     patched.set_model_patch_replace(
                         make_h3_sla_block_patch(block, i, spatch),
