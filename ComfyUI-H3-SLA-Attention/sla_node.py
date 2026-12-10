@@ -362,6 +362,24 @@ class H3SLAAttention(io.ComfyNode):
                         "cannot combine its key grouping with a per-key "
                         "bias, so it is ignored there (one-time log "
                         "warning).")),
+                io.Float.Input("tau",
+                    display_name="Tau (native retention)",
+                    default=0.0, min=0.0, max=5.0, step=0.1, optional=True,
+                    tooltip=(
+                        "Native-compatibility retention dial, forwarded to "
+                        "the kernel's tau argument (comfy_kitchen and spark "
+                        "engines; triton ignores it): 0 (default) = strict "
+                        "topk selection, the classic 1.6.10 behaviour. "
+                        "1.3 = the core's own native sparse node setting, "
+                        "where every query block ALSO keeps its tau-gated "
+                        "heavy tail of near-max-score blocks on top of the "
+                        "topk floor -- more retained attention mass, output "
+                        "tracks dense tighter per row, a bit slower. Higher "
+                        "= closer to dense = slower; A/B it. A quality dial, "
+                        "not a correctness one: the exact/protected set is "
+                        "untouched either way. Needs a recent comfy-kitchen; "
+                        "older wheels log a one-time warning and run strict."
+                        )),
             ],
             outputs=[io.Model.Output()],
         )
@@ -373,7 +391,7 @@ class H3SLAAttention(io.ComfyNode):
                 disable_fp16_accum=True, stabilize_motion=False,
                 reference_protection="Off", tail_correction=False,
                 use_int8_qk=True, engine="comfy_kitchen",
-                token_aug="0", ref_bias=0.0) -> io.NodeOutput:
+                token_aug="0", ref_bias=0.0, tau=0.0) -> io.NodeOutput:
         if not enabled:
             log.info("[H3Utils] SLA disabled; model passed through unchanged.")
             return io.NodeOutput(model)
@@ -397,6 +415,7 @@ class H3SLAAttention(io.ComfyNode):
                 engine=engine,
                 token_aug=int(token_aug),
                 ref_bias=float(ref_bias),
+                tau=float(tau),
             )
         except Exception:                                # noqa: BLE001
             # Triton missing, an incompatible GPU, a ComfyUI API change -- none
