@@ -395,7 +395,17 @@ def _ck_rank_blocks_globally(qb, kb, first, last, qk_scale):
     range qualifies regardless of score.
 
     Returns block indices in [first, last), best score first.
+
+    Callers may pass views: the streaming Light tier feeds this the qkv
+    projection's channel slices (``qkv.view(N, 3, H, D)[:, c]``), which are
+    strided and never contiguous, while ``mean_pool``'s Triton kernel
+    indexes flat. Make any non-contiguous input contiguous first -- a no-op
+    for the model-level path, whose transposed tensors already are.
     """
+    if not qb.is_contiguous():
+        qb = qb.contiguous()
+    if not kb.is_contiguous():
+        kb = kb.contiguous()
     pooled_q = mean_pool(qb, _CK_BLOCK).mean(dim=2, keepdim=True)   # (B,H,1,D)
     mu = kb.mean(dim=1, dtype=torch.float32)
     pooled_k = mean_pool(kb, _CK_BLOCK) - mu[:, :, None, :]         # (B,H,NK,D)
@@ -891,7 +901,8 @@ def _sla_merge_spans(spans):
     return [(a, b) for a, b in out if b > a]
 
 
-def _sla_light_reference_blocks(spatch, attn, h, reference_ranges, device):
+def _sla_light_reference_blocks(spatch, attn, h, reference_ranges, device,
+                                prefix=0, protected_ranges=()):
     """The Light reference tier for the streaming path: the best-scoring
     ``reference_sparsity`` fraction of each reference range, as token
     spans. The model-level tier ranks with the normed/rotated full q/k;
@@ -900,27 +911,47 @@ def _sla_light_reference_blocks(spatch, attn, h, reference_ranges, device):
     on the raw qkv projections of the reference rows (a bounded slice each)
     with the query population as the first producer chunk's rows -- the
     exact prefix queries, which are the rows that anchor references. One
-   -time warning says so plainly."""
-    spatch.warn_once(
-        "streaming_light",
-        "reference_protection's Light tier runs on the streaming engine's "
-        "query-averaged ranking over the RAW qkv projections (query "
-        "population: the first producer chunk's rows), not the model-level "
-        "path's normed full-q/k ranking -- a coarser approximation of the "
-        "same 'best % of every reference range' guarantee.")
+    -time warning says so plainly.
+
+    The quota runs only over blocks NOT already guaranteed: the exact
+    ``get_reference_quota_block_ranges`` subtraction the model-level tier
+    uses (``prefix`` + protect_audio's spans subtracted, the "never pays
+    for a block that is already guaranteed" rule). A reference range that
+    sits entirely under the leading prefix -- the everyday H3 layout at
+    ANY ref size, since the prefix is the video start -- therefore ranks
+    nothing and costs nothing: the ranked spans would merge into the
+    prefix regardless. Only ranges that extend past the protected set (a
+    reference video packed after the target video, a prefix-less call) pay
+    the per-call ranking, over their uncovered part only.
+    """
     rows_count = h.shape[0]
-    q_rows = torch.arange(min(_SLA_PRODUCER_CHUNK, rows_count), device=device)
-    qkv_q = attn.qkv_proj(h[q_rows])
-    q_g = qkv_q.view(q_rows.numel(), 3, attn.heads, attn.head_dim)[:, 0].unsqueeze(0)
     qk_scale = attn.head_dim ** -0.5
+    q_g = None
     spans = []
     for first, last in get_reference_quota_block_ranges(
-            reference_ranges, 0, (), _CK_BLOCK,
+            reference_ranges, prefix, protected_ranges, _CK_BLOCK,
             (rows_count + _CK_BLOCK - 1) // _CK_BLOCK):
         block_count = last - first
         keep = get_reference_quota_keep_count(block_count, spatch.reference_sparsity)
         if keep <= 0:
             continue
+        # First range that actually ranks: the one-time disclosure, and the
+        # query-population projection (the first producer chunk's rows) --
+        # both lazy, so the everyday fully-covered case pays neither.
+        if q_g is None:
+            spatch.warn_once(
+                "streaming_light",
+                "reference_protection's Light tier runs on the streaming "
+                "engine's query-averaged ranking over the RAW qkv "
+                "projections (query population: the first producer chunk's "
+                "rows), not the model-level path's normed full-q/k ranking "
+                "-- a coarser approximation of the same 'best % of every "
+                "reference range' guarantee.")
+            q_rows = torch.arange(
+                min(_SLA_PRODUCER_CHUNK, rows_count), device=device)
+            qkv_q = attn.qkv_proj(h[q_rows])
+            q_g = qkv_q.view(
+                q_rows.numel(), 3, attn.heads, attn.head_dim)[:, 0].unsqueeze(0)
         r0, r1 = first * _CK_BLOCK, min(rows_count, last * _CK_BLOCK)
         qkv_r = attn.qkv_proj(h[r0:r1])
         k_g = qkv_r.view(r1 - r0, 3, attn.heads, attn.head_dim)[:, 1].unsqueeze(0)
@@ -955,8 +986,17 @@ def _sla_protected_spans(spatch, to, n, attn, h):
                 # every query -- exact, layout-driven, plan-cacheable.
                 spans.extend((int(a), int(b)) for a, b in ref_ranges)
             else:
+                # The quota subtracts what is already guaranteed (the model-
+                # level tier's exact rule): the prefix covers the everyday
+                # leading reference region, so Light ranks -- and pays the
+                # per-call projection for -- only references that extend
+                # past the protected set.
                 spans.extend(_sla_light_reference_blocks(
-                    spatch, attn, h, ref_ranges, h.device))
+                    spatch, attn, h, ref_ranges, h.device,
+                    prefix=prefix,
+                    protected_ranges=(
+                        to.get("_h3sla_protected_ranges")
+                        if spatch.protect_audio else ())))
     return _sla_merge_spans(spans)
 
 
@@ -1122,8 +1162,15 @@ def h3_sla_sparse_attention(attn, h, rope_freqs, to, spatch, block_index):
     (``_h3sla_prefix``), the reference ranges (``_h3sla_reference_ranges``)
     and the dense-step flag (``_h3sla_dense``) -- the same dict the
     model-level override reads, which is how the two paths stay in
-    agreement about who runs sparse."""
-    import comfy_kitchen as ck   # ImportError -> caller's dense hand-off
+    agreement about who runs sparse.
+
+    The ENTIRE attempt -- protected-span construction (the Light tier's
+    content-dependent ranking included), the row plan, the kernel call,
+    and the output restore -- runs under the model-level path's failure
+    contract: any exception is remembered once (``state["failed"]``) and
+    this call is handed to the dense path instead. A plan bug must never
+    kill the run, and the kernel's own errors already couldn't.
+    """
 
     if _sla_stream_eligible(spatch, to, h, attn.head_dim) is not None:
         return None
@@ -1145,112 +1192,123 @@ def h3_sla_sparse_attention(attn, h, rope_freqs, to, spatch, block_index):
             "stabilize_motion has no equivalent in the comfy_kitchen engine "
             "(routing is stateless per call) and is ignored here.")
 
-    # --- the protected set, in original token order
-    spans = _sla_protected_spans(spatch, to, S, attn, h)
-    plan = _sla_row_plan(spatch, spans, S, device)
-    n_prot_blocks = plan["n_prot_blocks"]
-
-    # --- the branch's streaming statistics (previous step's kmean/vscale)
-    key = (block_index, S, tuple(to.get("uuids", ())))
-    pooled, first = _sla_pooled_stats(spatch, key, H, device)
-
-    # --- engine-specific call extras
-    extra = {}
-    if spatch.engine == "spark":
-        if not _sla_chunked_supports_order():
-            spatch.warn_once(
-                "spark_wheel",
-                "the spark engine needs comfy-kitchen>=0.2.43's key_order_from "
-                "on the chunked kernel; this wheel predates it, so the call "
-                "runs without the key regrouping (plain comfy_kitchen "
-                "semantics).")
-        else:
-            if spatch.token_aug:
-                spatch.warn_once(
-                    "spark_token_aug",
-                    "token_aug cannot be combined with the spark engine's key "
-                    "grouping (key_order_from) and is ignored in that engine.")
-            if spatch.ref_bias > 0:
-                spatch.warn_once(
-                    "spark_ref_bias",
-                    "ref_bias (key_bias) cannot be combined with the spark "
-                    "engine's key grouping (key_order_from) and is ignored in "
-                    "that engine.")
-            # The protected set (if any) sits at the front as the sink and
-            # keeps its rows below key_order_from; Spark-Reblock groups
-            # every row after it. Nothing protected -> the whole sequence
-            # groups (start 0). Everything protected -> nothing left to
-            # group, and the argument is left off.
-            start = n_prot_blocks * _CK_BLOCK
-            if start < S:
-                extra["key_order_from"] = start
-    elif spatch.token_aug:
-        if "token_aug" in _sla_chunked_params():
-            extra["token_aug"] = int(spatch.token_aug)
-        else:
-            spatch.warn_once(
-                "token_aug",
-                "token_aug needs a newer comfy_kitchen whose sol_attn_chunked "
-                "exposes that argument; it is ignored here (the installed "
-                "kernel predates it).")
-
-    # --- the producer: 4096-token qkv projections in the plan's row order
-    def chunks():
-        for r in plan["rows"]:
-            yield attn.qkv_proj(h[r])
-
-    def run():
-        return ck.sol_attn_chunked(
-            chunks, t=S, h=H,
-            rope_freqs=_sla_plan_rope_freqs(spatch, rope_freqs, plan),
-            qk_norm_weights=(
-                _comfy_cast_weight(attn.q_norm.weight, device),
-                _comfy_cast_weight(attn.k_norm.weight, device)),
-            kmean=None if first else pooled[0],
-            vscale=None if first else pooled[1],
-            scale=D ** -0.5,
-            topk_ratio=topk_ratio,
-            sink_blocks=[0, n_prot_blocks] if n_prot_blocks else [0, 0],
-            sink_q=[0, 0],
-            rope_eps=attn.q_norm.eps,
-            tail=bool(spatch.tail_correction),
-            **extra,
-        )
-
     try:
+        import comfy_kitchen as ck   # ImportError -> the dense hand-off below
+
+        # --- the protected set, in original token order. The Light tier's
+        # ranking depends on this call's actual q/k (never plan-cached), so
+        # it runs inside the contract: a failure here degrades this call to
+        # dense exactly like a kernel failure, instead of escaping through
+        # the model's forward.
+        spans = _sla_protected_spans(spatch, to, S, attn, h)
+        plan = _sla_row_plan(spatch, spans, S, device)
+        n_prot_blocks = plan["n_prot_blocks"]
+
+        # --- the branch's streaming statistics (previous step's kmean/vscale)
+        key = (block_index, S, tuple(to.get("uuids", ())))
+        pooled, first = _sla_pooled_stats(spatch, key, H, device)
+
+        # --- engine-specific call extras
+        extra = {}
+        if spatch.engine == "spark":
+            if not _sla_chunked_supports_order():
+                spatch.warn_once(
+                    "spark_wheel",
+                    "the spark engine needs comfy-kitchen>=0.2.43's "
+                    "key_order_from on the chunked kernel; this wheel "
+                    "predates it, so the call runs without the key "
+                    "regrouping (plain comfy_kitchen semantics).")
+            else:
+                if spatch.token_aug:
+                    spatch.warn_once(
+                        "spark_token_aug",
+                        "token_aug cannot be combined with the spark "
+                        "engine's key grouping (key_order_from) and is "
+                        "ignored in that engine.")
+                if spatch.ref_bias > 0:
+                    spatch.warn_once(
+                        "spark_ref_bias",
+                        "ref_bias (key_bias) cannot be combined with the "
+                        "spark engine's key grouping (key_order_from) and "
+                        "is ignored in that engine.")
+                # The protected set (if any) sits at the front as the sink
+                # and keeps its rows below key_order_from; Spark-Reblock
+                # groups every row after it. Nothing protected -> the whole
+                # sequence groups (start 0). Everything protected ->
+                # nothing left to group, and the argument is left off.
+                start = n_prot_blocks * _CK_BLOCK
+                if start < S:
+                    extra["key_order_from"] = start
+        elif spatch.token_aug:
+            if "token_aug" in _sla_chunked_params():
+                extra["token_aug"] = int(spatch.token_aug)
+            else:
+                spatch.warn_once(
+                    "token_aug",
+                    "token_aug needs a newer comfy_kitchen whose "
+                    "sol_attn_chunked exposes that argument; it is ignored "
+                    "here (the installed kernel predates it).")
+
+        # --- the producer: 4096-token qkv projections in the plan's row order
+        def chunks():
+            for r in plan["rows"]:
+                yield attn.qkv_proj(h[r])
+
+        def run():
+            return ck.sol_attn_chunked(
+                chunks, t=S, h=H,
+                rope_freqs=_sla_plan_rope_freqs(spatch, rope_freqs, plan),
+                qk_norm_weights=(
+                    _comfy_cast_weight(attn.q_norm.weight, device),
+                    _comfy_cast_weight(attn.k_norm.weight, device)),
+                kmean=None if first else pooled[0],
+                vscale=None if first else pooled[1],
+                scale=D ** -0.5,
+                topk_ratio=topk_ratio,
+                sink_blocks=[0, n_prot_blocks] if n_prot_blocks else [0, 0],
+                sink_q=[0, 0],
+                rope_eps=attn.q_norm.eps,
+                tail=bool(spatch.tail_correction),
+                **extra,
+            )
+
         out, kmean_next, vscale_next = run()
+        pooled[0].copy_(kmean_next)
+        pooled[1].copy_(vscale_next)
+
+        out = out.view(S, H * D)
+        _sla_restore_rows(out, plan)
+
+        st = spatch.state
+        st["calls"] += 1
+        st["seq"] = S
+        # Nominal bookkeeping for the run summary: the kernel routes its own
+        # per-query-block topk internally (topk_ratio of the 64-block grid),
+        # so the counted figure is the nominal kept fraction plus the
+        # always-exact protected blocks -- the same quantity the
+        # model-level path reports.
+        n_blocks = (S + _CK_BLOCK - 1) // _CK_BLOCK
+        st["kept"] = max(st["kept"], int(topk_ratio * n_blocks) + n_prot_blocks)
+        st["blocks"] = max(st["blocks"], n_blocks)
+        st["pinned"] = n_prot_blocks
+
+        return attn.out_proj(out)
     except Exception as exc:                     # noqa: BLE001
-        # A failed sparse call must never kill the run: remember the first
-        # failure for the run summary (the model-level path's exact policy)
-        # and hand this call to dense.
+        # A failed sparse attempt must never kill the run -- and "attempt"
+        # means the whole thing, not just the kernel call: a failure in the
+        # plan construction (the Light-tier ranking, the row plan, the rope
+        # reorder, the restore rotation) degrades exactly like a kernel
+        # failure. Remember the first failure for the run summary (the
+        # model-level path's exact policy) and hand this call to dense.
         if spatch.state["failed"] is None:
             spatch.state["failed"] = "%s: %s" % (exc.__class__.__name__, exc)
             log.warning(
-                "[H3Utils] SLA: streaming kernel failed (engine=%s, "
-                "block=%d), falling back to dense for the rest of this run: "
-                "%s", spatch.engine, block_index, spatch.state["failed"],
+                "[H3Utils] SLA: streaming path failed (engine=%s, block=%d), "
+                "falling back to dense for the rest of this run: %s",
+                spatch.engine, block_index, spatch.state["failed"],
                 exc_info=True,
             )
         return None
-    pooled[0].copy_(kmean_next)
-    pooled[1].copy_(vscale_next)
-
-    out = out.view(S, H * D)
-    _sla_restore_rows(out, plan)
-
-    st = spatch.state
-    st["calls"] += 1
-    st["seq"] = S
-    # Nominal bookkeeping for the run summary: the kernel routes its own
-    # per-query-block topk internally (topk_ratio of the 64-block grid), so
-    # the counted figure is the nominal kept fraction plus the always-exact
-    # protected blocks -- the same quantity the model-level path reports.
-    n_blocks = (S + _CK_BLOCK - 1) // _CK_BLOCK
-    st["kept"] = max(st["kept"], int(topk_ratio * n_blocks) + n_prot_blocks)
-    st["blocks"] = max(st["blocks"], n_blocks)
-    st["pinned"] = n_prot_blocks
-
-    return attn.out_proj(out)
 
 
 def make_h3_sla_block_patch(block, block_index, spatch):
