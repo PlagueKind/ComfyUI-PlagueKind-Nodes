@@ -262,12 +262,6 @@ def _new_state():
                               # statistics (native sol_attn_chunked pattern;
                               # allocated once under pause_malloc_graph,
                               # updated in place with copy_ afterwards).
-        "light_bufs": {},    # (n, uuids) -> (qkv_q [n_q,3HD], qkv_r
-                              # [r_max,3HD]) bf16: the streaming Light
-                              # tier's persistent projection buffers
-                              # (the #16148 pattern -- allocated once under
-                              # pause_malloc_graph, then F.linear(out=)
-                              # writes only; see _sla_light_bufs).
         "light_rank": {},    # (uuids, step) -> the Light tier's ranked
                               # reference spans for that step (computed by
                               # the step's first eligible block, reused by
@@ -1012,32 +1006,6 @@ def _sla_merge_spans(spans):
     return [(a, b) for a, b in out if b > a]
 
 
-def _sla_light_bufs(spatch, key, n_q, r_rows, heads, dim, device):
-    """The streaming Light tier's projection buffers, allocated ONCE per
-    branch under the malloc-graph pause (the #16148 long-lived pattern, the
-    same as the pooled kmean/vscale stats). Every step then writes into them
-    in place with F.linear(out=...) -- a fixed-address write is what a
-    captured malloc-graph replay needs, so the tier adds NO new allocation
-    pattern after the first step. (The per-block allocation storm this
-    replaces -- a ~176 MiB qkv projection plus ranker scratch on every one
-    of the 50 block calls of a step -- is exactly what made the aimdo graph
-    fail to compile its allocation set and raise 'aimdo memory compile
-    error' mid-run, breaking the dense hand-off behind it: 2026-12-11
-    server crash, reproducible only on the Light tier because it is the
-    only tier that ranks at all.)"""
-    bufs = spatch.state["light_bufs"].get(key)
-    if bufs is None or bufs[1].shape[0] < r_rows:
-        with pause_malloc_graph():
-            bufs = (
-                torch.empty((n_q, 3 * heads * dim), dtype=torch.bfloat16,
-                            device=device),
-                torch.empty((max(r_rows, 1), 3 * heads * dim),
-                            dtype=torch.bfloat16, device=device),
-            )
-            spatch.state["light_bufs"][key] = bufs
-    return bufs
-
-
 def _sla_light_reference_blocks(spatch, attn, h, reference_ranges, device,
                                 prefix=0, protected_ranges=(), step=None,
                                 branch_key=None):
@@ -1053,12 +1021,22 @@ def _sla_light_reference_blocks(spatch, attn, h, reference_ranges, device,
 
     RANKING FREQUENCY: the inputs that can change the ranking are this
     step's hidden state and the layout. Both are constant across the 50
-    block calls of a step, so the ranking is computed ONCE per step (by
-    the first eligible block) and cached for the rest -- the same
+    block calls of a step, so the ranking (and its two bounded qkv
+    projections) is computed ONCE per step, by the first eligible block,
+    and the cached spans serve the other 49 -- the same
     first-call-per-branch approximation class the kernel's own kmean/vscale
-    streaming statistics ride on, at a cost of 49 redundant qkv
-    projections per step saved. (Ranking per block instead would re-pay
-    the projection and ranker scratch on every call.)
+    streaming statistics ride on. This frequency is the crash fix
+    (2026-12-11): ranking PER BLOCK made a ~176 MiB projection plus
+    ranker scratch appear on all 50 calls of a step, an allocation storm
+    the aimdo malloc graph failed to compile ('aimdo memory compile
+    error'), which broke the dense hand-off behind it and aborted the
+    server. Once per step at a stable size is the same pattern class the
+    model's own per-step qkv allocation presents, so the tier no longer
+    perturbs the graph. (The projections go through the module's own
+    qkv_proj call, never a direct .weight matmul: under dynamic VRAM
+    loading the weight is a comfy_kitchen staged tensor whose base can sit
+    in the staging tier, and only the module's call handles that
+    machinery.)
 
     The quota runs only over blocks NOT already guaranteed: the exact
     ``get_reference_quota_block_ranges`` subtraction the model-level tier
@@ -1107,21 +1085,12 @@ def _sla_light_reference_blocks(spatch, attn, h, reference_ranges, device,
         r0, r1 = first * _CK_BLOCK, min(rows_count, last * _CK_BLOCK)
         rlen = r1 - r0
         if q_g is None:
-            # the persistent-buffer projections (allocated once per branch,
-            # written in place every step -- see _sla_light_bufs): the
-            # ~176 MiB qkv projection and its ranker scratch no longer
-            # appear as new allocation patterns on the streaming path.
-            qkv_q, qkv_r = _sla_light_bufs(
-                spatch, branch_key, n_q, rlen, attn.heads, attn.head_dim,
-                device)
             q_rows = torch.arange(n_q, device=device)
-            torch.nn.functional.linear(h[q_rows], attn.qkv_proj.weight,
-                                       out=qkv_q)
-            q_g = qkv_q.view(n_q, 3, attn.heads, attn.head_dim)[:, 0].unsqueeze(0)
-        r_view = qkv_r[:rlen]
-        torch.nn.functional.linear(h[r0:r1], attn.qkv_proj.weight,
-                                   out=r_view)
-        k_g = r_view.view(rlen, 3, attn.heads, attn.head_dim)[:, 1].unsqueeze(0)
+            qkv_q = attn.qkv_proj(h[q_rows])
+            q_g = qkv_q.view(
+                n_q, 3, attn.heads, attn.head_dim)[:, 0].unsqueeze(0)
+        qkv_r = attn.qkv_proj(h[r0:r1])
+        k_g = qkv_r.view(rlen, 3, attn.heads, attn.head_dim)[:, 1].unsqueeze(0)
         order = _ck_rank_blocks_globally(q_g, k_g, 0, block_count, qk_scale)
         for b in order[:keep]:
             spans.append((r0 + b * _CK_BLOCK, r0 + min(rlen, (b + 1) * _CK_BLOCK)))
