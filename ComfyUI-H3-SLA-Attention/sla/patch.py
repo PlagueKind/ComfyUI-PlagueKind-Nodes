@@ -463,7 +463,7 @@ def _ck_protected_block_set(qb, kb, NK, prefix, protected_ranges,
 def _ck_sol_attn(qb, kb, vb, topk_ratio, prefix, protected_ranges,
                  reference_ranges, reference_sparsity, stabilize_motion,
                  qk_scale, tail_correction=True, token_aug=0, ref_bias=0.0,
-                 state=None, spark=False, tau=0.0):
+                 state=None, spark=False):
     """Route through comfy_kitchen's real compiled sol_attn kernel (see
     Comfy-Org/ComfyUI PR #16072, comfy_kitchen>=0.2.32) instead of this
     package's own Triton path -- real CUDA int8 compute and a built-in
@@ -534,18 +534,6 @@ def _ck_sol_attn(qb, kb, vb, topk_ratio, prefix, protected_ranges,
     reference blocks (reference_protection Off, or the Light quota dropped
     them). Prefix/audio-only sinks keep a zero bias. The argument is
     feature-detected like token_aug, and ignored by the triton engine.
-
-    ``tau`` (>= 0; 0 = strict topk, the default) is the native-compatibility
-    retention dial: forwarded to the ck kernel's ``tau`` argument (the
-    comfy_kitchen and spark engines; the triton path ignores it), it makes
-    every query block also keep its tau-gated heavy tail of near-max-score
-    blocks on top of the topk floor -- the core's own native sparse node
-    runs this at 1.3, which is why it tracks dense output tighter per row
-    than a strict topk path. Higher tau keeps more mass (closer to dense, a
-    bit slower); 0 restores the classic 1.6.10 strict-topk selection. It is
-    a quality dial, not a correctness one: the exact/protected set is
-    untouched. Feature-detected like token_aug, with the same one-time
-    warning fallback on older wheels.
 
     ``spark`` (the node's third engine value, needs
     comfy-kitchen>=0.2.43) passes ``key_order_from`` -- the Spark-Attn key
@@ -739,18 +727,11 @@ def _ck_sol_attn(qb, kb, vb, topk_ratio, prefix, protected_ranges,
                     "key_bias; it is ignored here (the installed kernel predates "
                     "it).")
 
-    # tau (native-compatibility retention): 0 keeps the classic strict topk
-    # selection; >0 also keeps each query block's tau-gated heavy tail of
-    # near-max-score blocks, the core's native node behaviour (it runs 1.3).
-    if tau > 0:
-        if "tau" in _ck_sol_attn_params():
-            extra["tau"] = tau
-        else:
-            _ck_warn_once(
-                "tau",
-                "tau needs a comfy_kitchen whose sol_attn accepts it; it is "
-                "ignored here (strict topk selection, the classic 1.6.10 "
-                "behaviour).")
+    # tau was v1.7.3's native-compatibility retention dial; on this wheel
+    # topk_ratio > 0 makes the kernel's tau argument a bit-identical no-op
+    # (verified: topk>0 -> fixed budget, topk=0 -> tau routing), so v1.7.4
+    # drops the dead dial. Strict topk selection is the classic 1.6.10
+    # behaviour and what the kernel actually does.
 
     out = ck.sol_attn(
         qc, kc, vc, scale=qk_scale, sink_blocks=sink_blocks, sink_q=[0, 0],
@@ -912,8 +893,7 @@ class _SLAPatch:
 
     def __init__(self, state, engine, sparsity_ratio, min_seq_len,
                  protect_audio, reference_sparsity, tail_correction,
-                 token_aug, ref_bias, stabilize_motion, full_prefix=False,
-                 tau=0.0):
+                 token_aug, ref_bias, stabilize_motion):
         self.state = state
         self.engine = engine
         self.sparsity_ratio = sparsity_ratio
@@ -924,24 +904,16 @@ class _SLAPatch:
         self.token_aug = token_aug
         self.ref_bias = ref_bias
         self.stabilize_motion = stabilize_motion
-        # "Full Prefix" tier (the v1.7.0+ quality behavior that used to be
-        # implicit in Off): pin EVERY row before the first video segment
-        # (text + refs + audio) exactly. Default False restores the v1.6.10
-        # Off/Light/Heavy semantics -- protect_audio's language + audio
-        # spans (+ the reference quota tier) are the only pinned rows, the
-        # leading region is NOT, so references run sparse and the asked
-        # sparsity ratio is reachable (a 12-ref layout pinned ~494 of 1628
-        # blocks under the old default, clamping an asked 80% to ~50%).
-        self.full_prefix = bool(full_prefix)
-        # Native-compatibility retention dial, forwarded to the kernel's
-        # tau argument (both ck engines; the triton path's per-query LUT
-        # has no tau analogue and ignores it). 0 = strict topk selection
-        # (the classic 1.6.10 behaviour, the default); the core's own
-        # native node runs 1.3, where every query block also keeps the
-        # tau-gated heavy tail of near-max-score blocks on top of the topk
-        # floor -- more retained mass, closer to dense per row, a bit
-        # slower. It is a quality dial, not a correctness one.
-        self.tau = max(0.0, float(tau))
+        # The pinned row SET is exactly: protect_audio's language + audio
+        # spans plus the reference quota tier (Heavy = every ref block,
+        # Light = the best 15%, Off = nothing) -- the v1.6.10 semantics.
+        # Under that set the leading region (text + refs + audio under the
+        # video start) is NOT pinned wholesale, so references run sparse
+        # and the asked sparsity ratio is reachable (a 12-ref layout
+        # pinned ~494 of 1628 blocks under the v1.7.0-era default,
+        # clamping an asked 80% to ~50%; the v1.7.3-era "Full Prefix"
+        # tier that re-pinned it resolved bit-identical to Heavy in the
+        # everyday layout and folded into it in v1.7.4).
         self.step_data = None
         self._warned = set()
 
@@ -1104,31 +1076,24 @@ def _sla_light_reference_blocks(spatch, attn, h, reference_ranges, device,
 def _sla_protected_spans(spatch, to, n, attn, h):
     """The protected token spans in original order -- the model-level path's
     protected block SET, in token units: protect_audio's language/audio
-    spans, the reference protection (Heavy folded in exactly; Light ranked
-    per call; Off contributes nothing), and -- under the ``full_prefix``
-    tier only -- the exact leading prefix up to the first video segment.
-    Content-independent except for the Light tier (its ranking depends on
-    this call's content and is never plan-cached, the model-level path's
-    ``cacheable`` rule made explicit).
+    spans plus the reference tier (Heavy folded in exactly; Light ranked
+    once per step; Off contributes nothing). Content-independent except
+    for the Light tier (its ranking depends on this step's content and is
+    never plan-cached, the model-level path's ``cacheable`` rule made
+    explicit).
 
-    Tier semantics (v1.7.3, restored from the v1.6.10 behavior this
-    pack's user base was trained on): Off/Light/Heavy protect language +
-    audio and the reference tier, and leave the leading region (text +
-    refs + audio under the video start) in the SPARSE region -- references
-    participate in topk selection and the asked sparsity ratio is
-    reachable. The v1.7.0+ "pin everything before the video" quality
-    behavior is now the explicit ``full_prefix`` tier: it pins the whole
-    leading region (refs included), so the asked ratio only applies to
-    the video region (visible in the run summary's ``pinned`` count).
+    Tier semantics (v1.7.4, the v1.6.10 behavior this pack's user base
+    was trained on): all three tiers leave the leading region (text +
+    refs + audio under the video start) in the SPARSE region --
+    references participate in topk selection and the asked sparsity ratio
+    is reachable. The v1.7.0+ "pin everything before the video" quality
+    behavior is the Heavy tier under the everyday layout (its "all refs +
+    lang + audio" set covers exactly that region -- verified bit-identical
+    video) and the only tier that also pins post-video reference ranges.
     """
     sd = _sla_step_data(spatch, to)
     spans = []
-    prefix = sd.prefix if (spatch.full_prefix and 0 < sd.prefix <= n) else 0
-    if prefix:
-        # prefix == n (the whole sequence is the exact prefix -- a
-        # short-of-video layout) protects everything: the model-level
-        # path's "everything pinned" case, kept exact here as well.
-        spans.append((0, min(prefix, n)))
+    prefix = 0
     if spatch.protect_audio:
         spans.extend((a, b) for a, b in sd.protected_ranges)
     if not spans and spatch.protect_audio and 0 < sd.prefix <= n:
@@ -1145,15 +1110,13 @@ def _sla_protected_spans(spatch, to, n, attn, h):
                 spans.extend((int(a), int(b)) for a, b in ref_ranges)
             else:
                 # The quota subtracts what is already guaranteed (the model-
-                # level tier's exact rule): under full_prefix the prefix
-                # covers the everyday leading reference region, so Light
-                # ranks -- and pays the per-step projection for -- only
-                # references that extend past the protected set. Without
-                # the prefix (the v1.6.10 Off/Light/Heavy tiers) the ref
-                # ranges are uncovered by the protected set and rank fully.
+                # level tier's exact rule): only reference ranges that
+                # extend past the protected set (a reference video packed
+                # after the target video, a prefix-less legacy payload) pay
+                # the per-step ranking, over their uncovered part only.
                 # The ranking itself is computed once per step and cached
-                # for the step's other blocks (see the function's docstring);
-                # its buffers are the persistent light_bufs pair.
+                # for the step's other blocks (see the function's
+                # docstring).
                 spans.extend(_sla_light_reference_blocks(
                     spatch, attn, h, ref_ranges, h.device,
                     prefix=prefix,
@@ -1413,19 +1376,10 @@ def h3_sla_sparse_attention(attn, h, rope_freqs, to, spatch, block_index):
                     "sol_attn_chunked exposes that argument; it is ignored "
                     "here (the installed kernel predates it).")
 
-        # --- tau (native-compatibility retention, both ck engines): 0 keeps
-        # the classic strict topk selection; >0 also keeps each query
-        # block's tau-gated heavy tail of near-max-score blocks, the core's
-        # native node behaviour (it runs 1.3).
-        if spatch.tau > 0:
-            if "tau" in _sla_chunked_params():
-                extra["tau"] = spatch.tau
-            else:
-                spatch.warn_once(
-                    "tau",
-                    "tau needs a comfy_kitchen whose sol_attn_chunked "
-                    "accepts it; it is ignored here (strict topk selection, "
-                    "the classic 1.6.10 behaviour).")
+        # --- tau was v1.7.3's retention dial; a proven bit-identical no-op
+        # under topk_ratio > 0 on this wheel (the kernel's _topk_budget:
+        # topk>0 -> fixed budget, topk=0 -> -1 = tau routing), dropped in
+        # v1.7.4 with the rest of the dead surface.
 
         # --- the producer: 4096-token qkv projections in the plan's row order
         def chunks():
@@ -1644,15 +1598,16 @@ def _make_override(state, sparsity_ratio, blkq, blkk, min_seq_len,
             # Tier semantics (v1.7.3): Off/Light/Heavy restore v1.6.10 --
             # language + audio (+ the reference tier) are the only protected
             # rows, the leading region stays in the sparse region and the
-            # asked sparsity ratio is reachable. "Full Prefix" (the v1.7.0+
-            # quality behavior that used to be implicit in Off) additionally
-            # pins everything before the first video segment (refs included).
+            # asked sparsity ratio is reachable (the v1.6.10 semantics all
+            # three tiers share; Heavy's all-refs set covers the whole
+            # leading region under the everyday layout).
             protected_ranges = None
             prefix = 0
-            full_prefix = spatch is not None and spatch.full_prefix
             if protect_audio:
                 protected_ranges = list(sd.protected_ranges) or None
-                if protected_ranges is None or full_prefix:
+                if protected_ranges is None:
+                    # Legacy payload (the wrapper emitted no spans): v1.6.10
+                    # pinned the leading region as the only protection.
                     prefix = int(sd.prefix) or 0
             if prefix >= S:
                 prefix = 0
@@ -1673,9 +1628,7 @@ def _make_override(state, sparsity_ratio, blkq, blkk, min_seq_len,
                                    reference_sparsity, stabilize_motion,
                                    qk_scale, tail_correction=tail_correction,
                                    token_aug=token_aug, ref_bias=ref_bias,
-                                   state=state, spark=(engine == "spark"),
-                                   tau=spatch.tau if spatch is not None
-                                   else 0.0)
+                                   state=state, spark=(engine == "spark"))
                 # comfy_kitchen's sol_attn hardcodes a 64-token block; these
                 # are for the same run-summary stats the Triton path below
                 # reports, not a real selection this file made.
@@ -1850,28 +1803,29 @@ REFERENCE_LIGHT_SPARSITY = 0.85
 
 
 def _resolve_reference_sparsity(reference_protection):
-    """Resolve the reference-protection tier; old True/Manual values
-    migrate for compatibility.
+    """Resolve the reference-protection tier; old values migrate for
+    compatibility.
 
-    v1.7.3 tiers (the named tiers restored to their v1.6.10 semantics):
+    v1.7.4 tiers (the v1.6.10-restored semantics, the three distinct
+    behaviors the everyday H3 layout has):
 
     - ``heavy enforcement`` (old ``true``): every reference block exact,
-      on top of language + audio.
+      on top of language + audio. In the everyday layout (refs packed
+      before the video) this pins exactly the whole leading region --
+      the old ``full prefix`` tier's protection set (verified
+      bit-identical video), so ``full prefix`` / ``pin prefix`` legacy
+      workflow values resolve to this tier. It is the only tier that
+      also pins reference ranges packed AFTER the video.
     - ``light`` (old ``manual``): the best ``REFERENCE_LIGHT_SPARSITY``
       fraction (15%) of each reference range, on top of language + audio.
     - ``off`` (and the v1.7.2 ``sparse refs`` / ``text+audio`` alias):
       language + audio only. The leading region (text + refs + audio under
       the video start) stays in the SPARSE region, so the asked sparsity
-      ratio is reachable -- exactly v1.6.10's behavior for all three tiers.
-    - ``full prefix``: the v1.7.0+ quality behavior (implicit in "Off"
-      through v1.7.2) -- every row before the first video segment pinned
-      exactly, refs included; the asked ratio then only applies to the
-      video region.
+      ratio is reachable -- exactly v1.6.10's behavior. The default.
 
     The quota is what the reference tier contributes: 0.0 = every block
     exact, 0.85 = the best 15%, ``None`` = the tier contributes nothing
-    (``off``; under ``full prefix`` the refs are already covered by the
-    prefix, and the kernel's quota subtraction handles any remainder).
+    (``off``).
     """
     if reference_protection is True:
         mode = "true"
@@ -1879,12 +1833,13 @@ def _resolve_reference_sparsity(reference_protection):
         mode = "off"
     else:
         mode = str(reference_protection).strip().lower()
-    if mode in ("heavy enforcement", "true"):
+    if mode in ("heavy enforcement", "true", "full prefix", "pin prefix"):
+        # the legacy "full prefix" tier pinned the whole leading region,
+        # which is exactly Heavy's set in the everyday layout (and Heavy
+        # additionally covers post-video reference ranges)
         return "heavy enforcement", 0.0
     if mode in ("light", "manual"):
         return "light", REFERENCE_LIGHT_SPARSITY
-    if mode in ("full prefix", "pin prefix"):
-        return "full_prefix", None
     # "off" and the v1.7.2 "sparse refs" alias: language + audio only,
     # refs run sparse (v1.6.10 semantics).
     return "off", None
@@ -2154,7 +2109,7 @@ def patch_h3_sla(model, sparsity_ratio=0.90, block_size=64, min_seq_len=8192,
                  dense_steps="", disable_fp16_accum=True, stabilize_motion=False,
                  reference_protection="Off", tail_correction=False,
                  use_int8_qk=False, use_int8_pv=False, engine="triton",
-                 token_aug=0, ref_bias=0.0, tau=0.0):
+                 token_aug=0, ref_bias=0.0):
     """Return a clone of ``model`` whose H3 self-attention runs block-sparse.
 
     Weights are untouched; this only installs an attention override and a
@@ -2193,11 +2148,12 @@ def patch_h3_sla(model, sparsity_ratio=0.90, block_size=64, min_seq_len=8192,
     reinforcement of those blocks, not a quality tuned protection, and
     most likely unusable with max ref size mode), ``Light`` guarantees
     the best 15% of every reference range without displacing ordinary
-    video choices, and ``Full Prefix`` (the v1.7.0+ quality behavior that
-    was implicit in Off through v1.7.2) pins EVERY row before the first
-    video segment exactly -- text + refs + audio -- so the asked ratio
-    only applies to the video region and the run summary's ``pinned``
-    count shows the leading region's block cost.
+    video choices. These are the three distinct behaviors the everyday
+    layout has (in it, Heavy's all-refs set pins exactly the whole
+    leading region, which the v1.7.3-era ``Full Prefix`` tier did --
+    verified bit-identical video -- and legacy ``Full Prefix`` workflow
+    values resolve to Heavy; Heavy is also the only tier that pins
+    reference ranges packed after the video).
 
     ``tail_correction`` adds one pooled term per query block standing in for
     every key block ``topk`` left out, instead of plain top-k's hard zero for
@@ -2321,7 +2277,6 @@ def patch_h3_sla(model, sparsity_ratio=0.90, block_size=64, min_seq_len=8192,
         reference_protection
     )
     protect_audio = _resolve_audio_protection(protect_audio)
-    full_prefix = (reference_mode == "full_prefix")
 
     state = _new_state()
     patched = model.clone()
@@ -2335,7 +2290,7 @@ def patch_h3_sla(model, sparsity_ratio=0.90, block_size=64, min_seq_len=8192,
         state, engine, float(sparsity_ratio), int(min_seq_len),
         bool(protect_audio), reference_sparsity,
         bool(tail_correction), int(token_aug), float(ref_bias),
-        bool(stabilize_motion), full_prefix, float(tau))
+        bool(stabilize_motion))
 
     to = patched.model_options.get("transformer_options", {}).copy()
     to["optimized_attention_override"] = _make_override(
@@ -2398,7 +2353,7 @@ def patch_h3_sla(model, sparsity_ratio=0.90, block_size=64, min_seq_len=8192,
         "min_seq_len=%d | dense_last_steps=%d | dense_steps=%s | "
         "dense_backend=%s | protect_audio=%s | reference_protection=%s%s | "
         "disable_fp16_accum=%s | stabilize_motion=%s | tail_correction=%s | "
-        "use_int8_qk=%s | use_int8_pv=%s | token_aug=%d | ref_bias=%.2f%s%s",
+        "use_int8_qk=%s | use_int8_pv=%s | token_aug=%d | ref_bias=%.2f%s",
         engine, sparsity_ratio, blkq, blkk, min_seq_len, dense_last_steps,
         sorted(dense_step_set) or "-", dense_backend, protect_audio,
         reference_mode,
@@ -2406,7 +2361,6 @@ def patch_h3_sla(model, sparsity_ratio=0.90, block_size=64, min_seq_len=8192,
         disable_fp16_accum, stabilize_motion, bool(tail_correction),
         bool(use_int8_qk), bool(use_int8_pv), int(token_aug),
         float(ref_bias),
-        (" | tau=%.2f" % float(tau)) if float(tau) > 0 else "",
         (" | streaming on %d H3 blocks" % streaming_blocks)
         if streaming_blocks else "",
     )

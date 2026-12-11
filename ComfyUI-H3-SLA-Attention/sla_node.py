@@ -17,7 +17,7 @@ log = logging.getLogger("H3Utils")
 BLOCK_SIZES = ("32", "64", "128")
 # sol_attn's token_aug argument takes 0 or a multiple of 64 up to 256.
 TOKEN_AUG_SIZES = ("0", "64", "128", "256")
-REFERENCE_PROTECTION_MODES = ("Heavy Enforcement", "Light", "Off", "Full Prefix")
+REFERENCE_PROTECTION_MODES = ("Heavy Enforcement", "Light", "Off")
 # Mirrors an existing, widely-used sage-attention kernel dropdown's mode
 # list exactly (see sla/patch.py for the per-mode kernel + pv_accum_dtype
 # each one calls),
@@ -199,19 +199,21 @@ class H3SLAAttention(io.ComfyNode):
                         "conditioning/image-reference, and video-reference "
                         "block -- a reinforcement of those blocks, not a "
                         "protection tuned for reference quality, and is most "
-                        "likely unusable with max ref size mode. Light uses "
-                        "fixed 0.85 reference sparsity and guarantees the "
-                        "best-scoring 15% of each visual-reference range. "
-                        "Off (the default, the classic v1.6.10 behaviour) "
-                        "protects only language + audio and lets the "
-                        "references run in ordinary top-k -- the asked "
-                        "sparsity ratio is actually reached. Full Prefix "
-                        "additionally pins EVERY row before the first video "
-                        "segment exactly (text + refs + audio): the "
-                        "quality-maximal choice, but the asked ratio then "
-                        "only applies to the video region, so with many "
-                        "refs an asked 80% lands lower -- the run summary's "
-                        "'pinned' count shows the leading region's cost. "
+                        "likely unusable with max ref size mode. In the "
+                        "everyday layout (refs before the video) it pins "
+                        "exactly the whole leading region (text + refs + "
+                        "audio) -- the old Full Prefix tier's protection "
+                        "set, bit-identical video -- and is the only tier "
+                        "that also pins reference ranges packed AFTER the "
+                        "video. Light uses fixed 0.85 reference sparsity "
+                        "and guarantees the best-scoring 15% of each "
+                        "visual-reference range. Off (the default, the "
+                        "classic v1.6.10 behaviour) protects only language "
+                        "+ audio and lets the references run in ordinary "
+                        "top-k -- the asked sparsity ratio is actually "
+                        "reached. The run summary's 'pinned' count shows "
+                        "each tier's cost. Legacy 'Full Prefix' saved-"
+                        "workflow values resolve to Heavy Enforcement. "
                         "Quality note: reference attention is what anchors "
                         "reference identity; if identity slips at high "
                         "sparsity, raise the tier. Default Off preserves the "
@@ -362,24 +364,6 @@ class H3SLAAttention(io.ComfyNode):
                         "cannot combine its key grouping with a per-key "
                         "bias, so it is ignored there (one-time log "
                         "warning).")),
-                io.Float.Input("tau",
-                    display_name="Tau (native retention)",
-                    default=0.0, min=0.0, max=5.0, step=0.1, optional=True,
-                    tooltip=(
-                        "Native-compatibility retention dial, forwarded to "
-                        "the kernel's tau argument (comfy_kitchen and spark "
-                        "engines; triton ignores it): 0 (default) = strict "
-                        "topk selection, the classic 1.6.10 behaviour. "
-                        "1.3 = the core's own native sparse node setting, "
-                        "where every query block ALSO keeps its tau-gated "
-                        "heavy tail of near-max-score blocks on top of the "
-                        "topk floor -- more retained attention mass, output "
-                        "tracks dense tighter per row, a bit slower. Higher "
-                        "= closer to dense = slower; A/B it. A quality dial, "
-                        "not a correctness one: the exact/protected set is "
-                        "untouched either way. Needs a recent comfy-kitchen; "
-                        "older wheels log a one-time warning and run strict."
-                        )),
             ],
             outputs=[io.Model.Output()],
         )
@@ -391,7 +375,7 @@ class H3SLAAttention(io.ComfyNode):
                 disable_fp16_accum=True, stabilize_motion=False,
                 reference_protection="Off", tail_correction=False,
                 use_int8_qk=True, engine="comfy_kitchen",
-                token_aug="0", ref_bias=0.0, tau=0.0) -> io.NodeOutput:
+                token_aug="0", ref_bias=0.0) -> io.NodeOutput:
         if not enabled:
             log.info("[H3Utils] SLA disabled; model passed through unchanged.")
             return io.NodeOutput(model)
@@ -415,7 +399,6 @@ class H3SLAAttention(io.ComfyNode):
                 engine=engine,
                 token_aug=int(token_aug),
                 ref_bias=float(ref_bias),
-                tau=float(tau),
             )
         except Exception:                                # noqa: BLE001
             # Triton missing, an incompatible GPU, a ComfyUI API change -- none
