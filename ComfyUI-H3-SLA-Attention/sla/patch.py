@@ -262,6 +262,17 @@ def _new_state():
                               # statistics (native sol_attn_chunked pattern;
                               # allocated once under pause_malloc_graph,
                               # updated in place with copy_ afterwards).
+        "light_bufs": {},    # (n, uuids) -> (qkv_q [n_q,3HD], qkv_r
+                              # [r_max,3HD]) bf16: the streaming Light
+                              # tier's persistent projection buffers
+                              # (the #16148 pattern -- allocated once under
+                              # pause_malloc_graph, then F.linear(out=)
+                              # writes only; see _sla_light_bufs).
+        "light_rank": {},    # (uuids, step) -> the Light tier's ranked
+                              # reference spans for that step (computed by
+                              # the step's first eligible block, reused by
+                              # the other 49 -- see
+                              # _sla_light_reference_blocks).
         "plans": {},         # (spans, n, device) -> cached producer row-order
                               # plan for the streaming path (bounded LRU; the
                               # spans are layout-driven, so plans are safe to
@@ -1001,8 +1012,35 @@ def _sla_merge_spans(spans):
     return [(a, b) for a, b in out if b > a]
 
 
+def _sla_light_bufs(spatch, key, n_q, r_rows, heads, dim, device):
+    """The streaming Light tier's projection buffers, allocated ONCE per
+    branch under the malloc-graph pause (the #16148 long-lived pattern, the
+    same as the pooled kmean/vscale stats). Every step then writes into them
+    in place with F.linear(out=...) -- a fixed-address write is what a
+    captured malloc-graph replay needs, so the tier adds NO new allocation
+    pattern after the first step. (The per-block allocation storm this
+    replaces -- a ~176 MiB qkv projection plus ranker scratch on every one
+    of the 50 block calls of a step -- is exactly what made the aimdo graph
+    fail to compile its allocation set and raise 'aimdo memory compile
+    error' mid-run, breaking the dense hand-off behind it: 2026-12-11
+    server crash, reproducible only on the Light tier because it is the
+    only tier that ranks at all.)"""
+    bufs = spatch.state["light_bufs"].get(key)
+    if bufs is None or bufs[1].shape[0] < r_rows:
+        with pause_malloc_graph():
+            bufs = (
+                torch.empty((n_q, 3 * heads * dim), dtype=torch.bfloat16,
+                            device=device),
+                torch.empty((max(r_rows, 1), 3 * heads * dim),
+                            dtype=torch.bfloat16, device=device),
+            )
+            spatch.state["light_bufs"][key] = bufs
+    return bufs
+
+
 def _sla_light_reference_blocks(spatch, attn, h, reference_ranges, device,
-                                prefix=0, protected_ranges=()):
+                                prefix=0, protected_ranges=(), step=None,
+                                branch_key=None):
     """The Light reference tier for the streaming path: the best-scoring
     ``reference_sparsity`` fraction of each reference range, as token
     spans. The model-level tier ranks with the normed/rotated full q/k;
@@ -1011,7 +1049,16 @@ def _sla_light_reference_blocks(spatch, attn, h, reference_ranges, device,
     on the raw qkv projections of the reference rows (a bounded slice each)
     with the query population as the first producer chunk's rows -- the
     exact prefix queries, which are the rows that anchor references. One
-    -time warning says so plainly.
+    time warning says so plainly.
+
+    RANKING FREQUENCY: the inputs that can change the ranking are this
+    step's hidden state and the layout. Both are constant across the 50
+    block calls of a step, so the ranking is computed ONCE per step (by
+    the first eligible block) and cached for the rest -- the same
+    first-call-per-branch approximation class the kernel's own kmean/vscale
+    streaming statistics ride on, at a cost of 49 redundant qkv
+    projections per step saved. (Ranking per block instead would re-pay
+    the projection and ranker scratch on every call.)
 
     The quota runs only over blocks NOT already guaranteed: the exact
     ``get_reference_quota_block_ranges`` subtraction the model-level tier
@@ -1022,12 +1069,22 @@ def _sla_light_reference_blocks(spatch, attn, h, reference_ranges, device,
     nothing and costs nothing: the ranked spans would merge into the
     prefix regardless. Only ranges that extend past the protected set (a
     reference video packed after the target video, a prefix-less call) pay
-    the per-call ranking, over their uncovered part only.
+    the per-step ranking, over their uncovered part only.
     """
     rows_count = h.shape[0]
     qk_scale = attn.head_dim ** -0.5
     q_g = None
     spans = []
+    # the per-step ranking cache: one entry per (branch, step), the stale
+    # step's entry evicted on write (a few KB at most, two entries live)
+    lr = None
+    lkey = None
+    if step is not None and branch_key is not None:
+        lr = spatch.state["light_rank"]
+        lkey = (branch_key, step)
+        if lkey in lr:
+            return lr[lkey]
+    n_q = min(_SLA_PRODUCER_CHUNK, rows_count)
     for first, last in get_reference_quota_block_ranges(
             reference_ranges, prefix, protected_ranges, _CK_BLOCK,
             (rows_count + _CK_BLOCK - 1) // _CK_BLOCK):
@@ -1035,29 +1092,43 @@ def _sla_light_reference_blocks(spatch, attn, h, reference_ranges, device,
         keep = get_reference_quota_keep_count(block_count, spatch.reference_sparsity)
         if keep <= 0:
             continue
-        # First range that actually ranks: the one-time disclosure, and the
-        # query-population projection (the first producer chunk's rows) --
-        # both lazy, so the everyday fully-covered case pays neither.
-        if q_g is None:
-            spatch.warn_once(
-                "streaming_light",
-                "reference_protection's Light tier runs on the streaming "
-                "engine's query-averaged ranking over the RAW qkv "
-                "projections (query population: the first producer chunk's "
-                "rows), not the model-level path's normed full-q/k ranking "
-                "-- a coarser approximation of the same 'best % of every "
-                "reference range' guarantee.")
-            q_rows = torch.arange(
-                min(_SLA_PRODUCER_CHUNK, rows_count), device=device)
-            qkv_q = attn.qkv_proj(h[q_rows])
-            q_g = qkv_q.view(
-                q_rows.numel(), 3, attn.heads, attn.head_dim)[:, 0].unsqueeze(0)
+        # First range that actually ranks: the one-time disclosure.
+        spatch.warn_once(
+            "streaming_light",
+            "reference_protection's Light tier runs on the streaming "
+            "engine's query-averaged ranking over the RAW qkv "
+            "projections (query population: the first producer chunk's "
+            "rows), not the model-level path's normed full-q/k ranking "
+            "-- a coarser approximation of the same 'best % of every "
+            "reference range' guarantee. The ranking is computed once per "
+            "step (first eligible block) and reused across the step's "
+            "blocks -- the same first-call-per-branch approximation the "
+            "kernel's kmean/vscale statistics use.")
         r0, r1 = first * _CK_BLOCK, min(rows_count, last * _CK_BLOCK)
-        qkv_r = attn.qkv_proj(h[r0:r1])
-        k_g = qkv_r.view(r1 - r0, 3, attn.heads, attn.head_dim)[:, 1].unsqueeze(0)
+        rlen = r1 - r0
+        if q_g is None:
+            # the persistent-buffer projections (allocated once per branch,
+            # written in place every step -- see _sla_light_bufs): the
+            # ~176 MiB qkv projection and its ranker scratch no longer
+            # appear as new allocation patterns on the streaming path.
+            qkv_q, qkv_r = _sla_light_bufs(
+                spatch, branch_key, n_q, rlen, attn.heads, attn.head_dim,
+                device)
+            q_rows = torch.arange(n_q, device=device)
+            torch.nn.functional.linear(h[q_rows], attn.qkv_proj.weight,
+                                       out=qkv_q)
+            q_g = qkv_q.view(n_q, 3, attn.heads, attn.head_dim)[:, 0].unsqueeze(0)
+        r_view = qkv_r[:rlen]
+        torch.nn.functional.linear(h[r0:r1], attn.qkv_proj.weight,
+                                   out=r_view)
+        k_g = r_view.view(rlen, 3, attn.heads, attn.head_dim)[:, 1].unsqueeze(0)
         order = _ck_rank_blocks_globally(q_g, k_g, 0, block_count, qk_scale)
         for b in order[:keep]:
-            spans.append((r0 + b * _CK_BLOCK, r0 + min(r1 - r0, (b + 1) * _CK_BLOCK)))
+            spans.append((r0 + b * _CK_BLOCK, r0 + min(rlen, (b + 1) * _CK_BLOCK)))
+    if lkey is not None and lr is not None:
+        for k in [k for k in lr if k[0] == branch_key and k[1] != step]:
+            del lr[k]
+        lr[lkey] = spans
     return spans
 
 
@@ -1107,16 +1178,21 @@ def _sla_protected_spans(spatch, to, n, attn, h):
                 # The quota subtracts what is already guaranteed (the model-
                 # level tier's exact rule): under full_prefix the prefix
                 # covers the everyday leading reference region, so Light
-                # ranks -- and pays the per-call projection for -- only
+                # ranks -- and pays the per-step projection for -- only
                 # references that extend past the protected set. Without
                 # the prefix (the v1.6.10 Off/Light/Heavy tiers) the ref
                 # ranges are uncovered by the protected set and rank fully.
+                # The ranking itself is computed once per step and cached
+                # for the step's other blocks (see the function's docstring);
+                # its buffers are the persistent light_bufs pair.
                 spans.extend(_sla_light_reference_blocks(
                     spatch, attn, h, ref_ranges, h.device,
                     prefix=prefix,
                     protected_ranges=(
                         sd.protected_ranges
-                        if spatch.protect_audio else ())))
+                        if spatch.protect_audio else ()),
+                    step=spatch.state["step"],
+                    branch_key=tuple(to.get("uuids", ()))))
     return _sla_merge_spans(spans)
 
 
