@@ -139,24 +139,9 @@ app.registerExtension({
                     }
                 }
 
-                // 2. Rebuild node.inputs so only active sockets exist in the graph
-                if (node._all_inputs) {
-                    for (let i = node.inputs.length - 1; i >= 0; i--) {
-                        const inp = node.inputs[i];
-                        if (dimensionWidgets.includes(inp.name) && !show.includes(inp.name)) {
-                            if (inp.link !== null) {
-                                node.disconnectInput(i);
-                            }
-                        }
-                    }
-
-                    node.inputs = node._all_inputs.filter(inp => {
-                        if (dimensionWidgets.includes(inp.name)) {
-                            return show.includes(inp.name);
-                        }
-                        return true;
-                    });
-                }
+                // NOTE: node.inputs is intentionally NOT rebuilt/filtered here.
+                // Removing sockets shifts slot indices, which detaches saved
+                // image/mask links in the newer frontend (widget input sockets).
 
                 const computed = node.computeSize();
                 node.setSize([node.size[0], computed[1]]);
