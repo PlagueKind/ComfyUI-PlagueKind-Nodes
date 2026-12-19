@@ -398,7 +398,7 @@ class PK_MiniMaxH3Combined(io.ComfyNode):
                 references=None, mods=None,
                 reference_fps=24.0, max_total_tokens=0,
                 refmod_vlm_resolution=0, max_ref_dit_tokens=0,
-                refmod_vlm="auto") -> io.NodeOutput:
+                refmod_vlm="auto", video=None, audio=None) -> io.NodeOutput:
         core = _core()
 
         if not math.isfinite(reference_fps) or not 1 <= reference_fps <= 120:
@@ -459,6 +459,24 @@ class PK_MiniMaxH3Combined(io.ComfyNode):
                 z = vae.encode(resized)
                 ref_blocks.append({"kind": "image", "latent_h": th // 16, "latent_w": tw // 16, "latent": z})
                 block_labels.append(mapping[-1])
+
+        # ---- v1.5.6 legacy single video/audio inputs ----
+        # Saved workflows from <= 1.5.6 still pass `video` and `audio` as inputs
+        # even though those sockets were replaced by the reference_* autogrow
+        # inputs in 1.6.0. Keep accepting them and fold them into the new maps
+        # at the same point in the reference order as before.
+        if video is not None:
+            reference_videos = dict(reference_videos or {})
+            slot = 0
+            while f"reference_video_{slot}" in reference_videos:
+                slot += 1
+            reference_videos[f"reference_video_{slot}"] = video
+        if audio is not None:
+            reference_audios = dict(reference_audios or {})
+            slot = 0
+            while f"reference_audio_{slot}" in reference_audios:
+                slot += 1
+            reference_audios[f"reference_audio_{slot}"] = audio
 
         # ---- native-style reference videos (Autogrow `reference_videos`) ----
         # Mirrors core's MiniMaxH3ReferenceToVideo ref_videos/ref_video_audios:
